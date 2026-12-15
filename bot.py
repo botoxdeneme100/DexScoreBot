@@ -12,10 +12,11 @@ GOPLUS_API_KEY = os.getenv("GOPLUS_API_KEY", "").strip()
 
 MIN_LIKIDITE_USD = 10000.0
 MIN_SKOR = 80
+MAX_VERGI_YUZDE = 0.0  # Alım veya satım vergisi > 0 ise otomatik ele
 MAX_RAPOR_ADEDI = 3
 MAX_TARAMA_ADEDI = 25
 TIMEOUT = 10
-HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.2"}
+HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.3"}
 
 EVM_CHAIN_IDS: Dict[str, str] = {
     "ethereum": "1",
@@ -195,8 +196,8 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
         if cannot_sell:
             uyarilar.append("Satış Engeli")
             ceza += 20.0
-        if (buy_tax or 0.0) >= 10.0 or (sell_tax or 0.0) >= 10.0:
-            uyarilar.append(f"Vergi A:{buy_tax or 0:.0f}%/S:{sell_tax or 0:.0f}%")
+        if (buy_tax or 0.0) > MAX_VERGI_YUZDE or (sell_tax or 0.0) > MAX_VERGI_YUZDE:
+            uyarilar.append(f"Vergi A:{buy_tax or 0:g}%/S:{sell_tax or 0:g}%")
             ceza += 12.0 if max(buy_tax or 0.0, sell_tax or 0.0) < 50.0 else 25.0
         if _flag_aktif_mi(info.get("slippage_modifiable")):
             uyarilar.append("Vergi Değişebilir")
@@ -342,6 +343,14 @@ def puan_ve_metrik_hazirla(
         except Exception:
             parite_yasi_saat = None
 
+    alis_vergisi = hp_info.get("buy_tax") if hp_info.get("buy_tax") is not None else gp_info.get("buy_tax")
+    satis_vergisi = hp_info.get("sell_tax") if hp_info.get("sell_tax") is not None else gp_info.get("sell_tax")
+
+    vergi_elenmeli = bool(
+        (alis_vergisi is not None and alis_vergisi > MAX_VERGI_YUZDE)
+        or (satis_vergisi is not None and satis_vergisi > MAX_VERGI_YUZDE)
+    )
+
     puan = 0.0
     kaynaklar = ["DEXScreener"]
     uyarilar: List[str] = list(gp_info.get("uyarilar") or [])
@@ -386,9 +395,6 @@ def puan_ve_metrik_hazirla(
 
     toplam_skor = int(round(max(0.0, min(100.0, puan))))
 
-    alis_vergisi = hp_info.get("buy_tax") if hp_info.get("buy_tax") is not None else gp_info.get("buy_tax")
-    satis_vergisi = hp_info.get("sell_tax") if hp_info.get("sell_tax") is not None else gp_info.get("sell_tax")
-
     return {
         "coin_adi": coin_adi,
         "sembol": sembol,
@@ -405,6 +411,7 @@ def puan_ve_metrik_hazirla(
         "parite_yasi_saat": parite_yasi_saat,
         "alis_vergisi": alis_vergisi,
         "satis_vergisi": satis_vergisi,
+        "vergi_elenmeli": vergi_elenmeli,
         "open_source": gp_info.get("open_source"),
         "kaynaklar": "+".join(kaynaklar),
         "uyarilar": uyarilar,
@@ -523,6 +530,10 @@ def yeni_coinleri_getir(
             if not kayit["adres"]:
                 kayit["adres"] = adres
 
+            # Alım veya satım vergisi > 0 ise otomatik ele
+            if kayit["vergi_elenmeli"]:
+                continue
+
             # Sadece 80 ve üzeri puan alan coinleri al
             if kayit["skor"] < MIN_SKOR:
                 continue
@@ -544,6 +555,9 @@ if __name__ == "__main__":
         for c in coinler:
             telegram_gonder(raporu_bicimlendir(c))
             time.sleep(0.5)
-        print(f"{len(coinler)} adet {MIN_SKOR}+ puanlı coin raporu gönderildi.")
+        print(f"{len(coinler)} adet uygun coin raporu gönderildi.")
     else:
-        print(f"Şu an Likidite >= ${MIN_LIKIDITE_USD:,.0f} ve Skor >= {MIN_SKOR} kriterine uyan coin bulunamadı.")
+        print(
+            f"Şu an Likidite >= ${MIN_LIKIDITE_USD:,.0f}, "
+            f"Skor >= {MIN_SKOR} ve Vergi <= %{MAX_VERGI_YUZDE:g} kriterine uyan coin bulunamadı."
+        )

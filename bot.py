@@ -1,6 +1,6 @@
 import os
 import time
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from dotenv import load_dotenv
 import requests
 
@@ -10,8 +10,9 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GOPLUS_API_KEY = os.getenv("GOPLUS_API_KEY", "").strip()
 
+MIN_LIKIDITE_USD = 10000.0
 TIMEOUT = 10
-HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/2.1"}
+HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.0"}
 
 EVM_CHAIN_IDS: Dict[str, str] = {
     "ethereum": "1",
@@ -23,6 +24,26 @@ EVM_CHAIN_IDS: Dict[str, str] = {
     "avalanche": "43114",
     "optimism": "10",
 }
+
+ZERO_ADDRESSES = {
+    "",
+    "0x0000000000000000000000000000000000000000",
+    "0x000000000000000000000000000000000000dead",
+}
+
+
+def _flag_aktif_mi(val: Any) -> bool:
+    return str(val).strip().lower() in {"1", "true", "yes"}
+
+
+def _yuzde_cevir(val: Any) -> Optional[float]:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        sayi = float(val)
+        return sayi * 100.0 if 0 < sayi <= 1.0 else sayi
+    except Exception:
+        return None
 
 
 def _cozumlenen_chat_id(ham_id: str) -> Union[int, str]:
@@ -59,7 +80,7 @@ def telegram_gonder(mesaj: str) -> None:
 def honeypot_sorgula(chain: str, adres: str) -> Dict[str, Any]:
     chain_id = EVM_CHAIN_IDS.get(chain.lower())
     if not chain_id or not adres.startswith("0x"):
-        return {"kontrol_edildi": False, "is_honeypot": False}
+        return {"kontrol_edildi": False, "is_honeypot": False, "buy_tax": None, "sell_tax": None}
 
     try:
         resp = requests.get(
@@ -69,22 +90,35 @@ def honeypot_sorgula(chain: str, adres: str) -> Dict[str, Any]:
             timeout=TIMEOUT,
         )
         if not resp.ok:
-            return {"kontrol_edildi": False, "is_honeypot": False}
+            return {"kontrol_edildi": False, "is_honeypot": False, "buy_tax": None, "sell_tax": None}
 
         data = resp.json() or {}
         hp_res = data.get("honeypotResult") or {}
+        sim_res = data.get("simulationResult") or {}
         return {
             "kontrol_edildi": True,
             "is_honeypot": bool(hp_res.get("isHoneypot", False)),
+            "buy_tax": _yuzde_cevir(sim_res.get("buyTax")),
+            "sell_tax": _yuzde_cevir(sim_res.get("sellTax")),
         }
     except Exception:
-        return {"kontrol_edildi": False, "is_honeypot": False}
+        return {"kontrol_edildi": False, "is_honeypot": False, "buy_tax": None, "sell_tax": None}
 
 
 def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
     headers = dict(HEADERS)
     if GOPLUS_API_KEY:
         headers["Authorization"] = f"Bearer {GOPLUS_API_KEY}"
+
+    base_out: Dict[str, Any] = {
+        "kontrol_edildi": False,
+        "is_honeypot": False,
+        "buy_tax": None,
+        "sell_tax": None,
+        "open_source": None,
+        "uyarilar": [],
+        "ceza": 0.0,
+    }
 
     try:
         if chain.lower() == "solana":
@@ -95,28 +129,39 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
                 timeout=TIMEOUT,
             )
             if not resp.ok:
-                return {"kontrol_edildi": False, "is_honeypot": False, "bayraklar": []}
+                return base_out
 
             result_map = (resp.json() or {}).get("result") or {}
-            token_info = result_map.get(adres) or result_map.get(adres.lower()) or {}
-            if not token_info:
-                return {"kontrol_edildi": False, "is_honeypot": False, "bayraklar": []}
+            info = result_map.get(adres) or result_map.get(adres.lower()) or {}
+            if not info:
+                return base_out
 
-            bayraklar: List[str] = []
-            if str((token_info.get("mintable") or {}).get("status", "0")) == "1":
-                bayraklar.append("Mint Açık")
-            if str((token_info.get("freezeable") or {}).get("status", "0")) == "1":
-                bayraklar.append("Freeze Yetkisi")
+            uyarilar: List[str] = []
+            ceza = 0.0
+
+            if _flag_aktif_mi((info.get("mintable") or {}).get("status")):
+                uyarilar.append("Mint Açık")
+                ceza += 8.0
+            if _flag_aktif_mi((info.get("freezeable") or {}).get("status")):
+                uyarilar.append("Freeze Yetkisi")
+                ceza += 8.0
+            if _flag_aktif_mi((info.get("metadata_mutable") or {}).get("metadataModifiable")):
+                uyarilar.append("Metadata Değişebilir")
+                ceza += 4.0
 
             return {
                 "kontrol_edildi": True,
                 "is_honeypot": False,
-                "bayraklar": bayraklar,
+                "buy_tax": 0.0,
+                "sell_tax": 0.0,
+                "open_source": None,
+                "uyarilar": uyarilar,
+                "ceza": min(25.0, ceza),
             }
 
         chain_id = EVM_CHAIN_IDS.get(chain.lower())
         if not chain_id or not adres.startswith("0x"):
-            return {"kontrol_edildi": False, "is_honeypot": False, "bayraklar": []}
+            return base_out
 
         resp = requests.get(
             f"https://api.gopluslabs.io/api/v1/token_security/{chain_id}",
@@ -125,54 +170,187 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
             timeout=TIMEOUT,
         )
         if not resp.ok:
-            return {"kontrol_edildi": False, "is_honeypot": False, "bayraklar": []}
+            return base_out
 
         result_map = (resp.json() or {}).get("result") or {}
-        token_info = result_map.get(adres.lower()) or result_map.get(adres) or {}
-        if not token_info:
-            return {"kontrol_edildi": False, "is_honeypot": False, "bayraklar": []}
+        info = result_map.get(adres.lower()) or result_map.get(adres) or {}
+        if not info:
+            return base_out
 
-        bayraklar = []
-        is_hp = str(token_info.get("is_honeypot", "0")) == "1"
+        uyarilar = []
+        ceza = 0.0
+
+        is_hp = _flag_aktif_mi(info.get("is_honeypot"))
+        cannot_sell = _flag_aktif_mi(info.get("cannot_sell_all"))
+        buy_tax = _yuzde_cevir(info.get("buy_tax"))
+        sell_tax = _yuzde_cevir(info.get("sell_tax"))
+        open_source = _flag_aktif_mi(info.get("is_open_source"))
+
         if is_hp:
-            bayraklar.append("Honeypot")
-        if str(token_info.get("is_mintable", "0")) == "1":
-            bayraklar.append("Mint Açık")
-        if str(token_info.get("is_proxy", "0")) == "1":
-            bayraklar.append("Proxy")
-        if str(token_info.get("is_blacklisted", "0")) == "1":
-            bayraklar.append("Blacklist")
-        if str(token_info.get("can_take_back_ownership", "0")) == "1":
-            bayraklar.append("Sahiplik Geri Alınabilir")
+            uyarilar.append("HONEYPOT")
+            ceza += 30.0
+        if cannot_sell:
+            uyarilar.append("Satış Engeli")
+            ceza += 20.0
+        if (buy_tax or 0.0) >= 10.0 or (sell_tax or 0.0) >= 10.0:
+            uyarilar.append(f"Vergi A:{buy_tax or 0:.0f}%/S:{sell_tax or 0:.0f}%")
+            ceza += 12.0 if max(buy_tax or 0.0, sell_tax or 0.0) < 50.0 else 25.0
+        if _flag_aktif_mi(info.get("slippage_modifiable")):
+            uyarilar.append("Vergi Değişebilir")
+            ceza += 6.0
+        if _flag_aktif_mi(info.get("transfer_pausable")):
+            uyarilar.append("Transfer Durdurulabilir")
+            ceza += 7.0
+        if _flag_aktif_mi(info.get("is_mintable")):
+            uyarilar.append("Mint Açık")
+            ceza += 8.0
+        if _flag_aktif_mi(info.get("is_proxy")):
+            uyarilar.append("Proxy")
+            ceza += 4.0
+        if _flag_aktif_mi(info.get("is_blacklisted")):
+            uyarilar.append("Blacklist")
+            ceza += 6.0
+        if _flag_aktif_mi(info.get("is_whitelisted")):
+            uyarilar.append("Whitelist")
+            ceza += 3.0
+        if _flag_aktif_mi(info.get("can_take_back_ownership")):
+            uyarilar.append("Sahiplik Geri Alınabilir")
+            ceza += 8.0
+        if _flag_aktif_mi(info.get("balance_mutable")):
+            uyarilar.append("Bakiye Değiştirilebilir")
+            ceza += 10.0
+        if _flag_aktif_mi(info.get("trading_cooldown")):
+            uyarilar.append("Cooldown Aktif")
+            ceza += 3.0
+
+        owner_addr = str(info.get("owner_address") or "").strip().lower()
+        if owner_addr and owner_addr not in ZERO_ADDRESSES:
+            uyarilar.append("Ownership Renounced Değil")
+            ceza += 4.0
+
+        if not open_source:
+            uyarilar.append("KONTRAT KAYNAK KODU ACIK DEGIL")
+            ceza += 6.0
 
         return {
             "kontrol_edildi": True,
-            "is_honeypot": is_hp,
-            "bayraklar": bayraklar,
+            "is_honeypot": is_hp or cannot_sell,
+            "buy_tax": buy_tax,
+            "sell_tax": sell_tax,
+            "open_source": open_source,
+            "uyarilar": uyarilar,
+            "ceza": min(35.0, ceza),
         }
     except Exception:
-        return {"kontrol_edildi": False, "is_honeypot": False, "bayraklar": []}
+        return base_out
 
 
-def ucretsiz_puan_hesapla(
+def rugcheck_sorgula(chain: str, adres: str) -> Dict[str, Any]:
+    if chain.lower() != "solana" or not adres:
+        return {"kontrol_edildi": False, "uyarilar": [], "ceza": 0.0}
+
+    endpoints = [
+        f"https://api.rugcheck.xyz/v1/tokens/{adres}/report",
+        f"https://api.rugcheck.xyz/v1/tokens/{adres}/report/summary",
+    ]
+
+    for url in endpoints:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            if not resp.ok:
+                continue
+
+            data = resp.json() or {}
+            if not isinstance(data, dict) or not data:
+                continue
+
+            uyarilar: List[str] = []
+            ceza = 0.0
+
+            raw_score = data.get("score_normalised")
+            if raw_score is None:
+                raw_score = data.get("score")
+
+            if raw_score is not None:
+                try:
+                    skor_val = float(raw_score)
+                    if skor_val >= 5000 or (0 <= skor_val <= 100 and skor_val >= 50):
+                        uyarilar.append(f"RugCheck Yüksek Risk ({skor_val:g})")
+                        ceza += 12.0
+                    elif skor_val >= 1000 or (0 <= skor_val <= 100 and skor_val >= 25):
+                        uyarilar.append(f"RugCheck Orta Risk ({skor_val:g})")
+                        ceza += 6.0
+                except Exception:
+                    pass
+
+            risks = data.get("risks")
+            if isinstance(risks, list):
+                for r in risks[:3]:
+                    if isinstance(r, dict):
+                        ad = str(r.get("name") or r.get("level") or "").strip()
+                        if ad and ad not in uyarilar:
+                            uyarilar.append(f"RC: {ad}")
+                            ceza += 4.0
+
+            return {
+                "kontrol_edildi": True,
+                "uyarilar": uyarilar[:4],
+                "ceza": min(18.0, ceza),
+            }
+        except Exception:
+            continue
+
+    return {"kontrol_edildi": False, "uyarilar": [], "ceza": 0.0}
+
+
+def puan_ve_metrik_hazirla(
     pair: Dict[str, Any],
     hp_info: Dict[str, Any],
     gp_info: Dict[str, Any],
-) -> Tuple[float, str, List[str]]:
+    rc_info: Dict[str, Any],
+) -> Dict[str, Any]:
+    base_token = pair.get("baseToken") or {}
+    coin_adi = str(base_token.get("name") or base_token.get("symbol") or "Bilinmiyor").strip()
+    sembol = str(base_token.get("symbol") or "TOKEN").strip()
+    chain = str(pair.get("chainId") or "").lower().strip()
+    pair_adres = str(pair.get("pairAddress") or "").strip()
+    dex_url = str(pair.get("url") or "").strip()
+    if not dex_url and chain and pair_adres:
+        dex_url = f"https://dexscreener.com/{chain}/{pair_adres}"
+
     likidite = float((pair.get("liquidity") or {}).get("usd") or 0)
+    hacim_5dk = float((pair.get("volume") or {}).get("m5") or 0)
     hacim_24s = float((pair.get("volume") or {}).get("h24") or 0)
+
+    txns_5dk = ((pair.get("txns") or {}).get("m5") or {})
+    alim_5dk = int(txns_5dk.get("buys") or 0)
+    satim_5dk = int(txns_5dk.get("sells") or 0)
+    toplam_islem_5dk = alim_5dk + satim_5dk
+
+    alim_islem_orani = (alim_5dk / toplam_islem_5dk * 100.0) if toplam_islem_5dk > 0 else 0.0
+    hacim_likidite_orani = (hacim_24s / likidite * 100.0) if likidite > 0 else 0.0
+
+    created_ms = pair.get("pairCreatedAt")
+    parite_yasi_saat: Optional[float] = None
+    if created_ms:
+        try:
+            age_sec = max(0.0, time.time() - (float(created_ms) / 1000.0))
+            parite_yasi_saat = round(age_sec / 3600.0, 2)
+        except Exception:
+            parite_yasi_saat = None
 
     puan = 0.0
     kaynaklar = ["DEXScreener"]
-    uyarilar: List[str] = list(gp_info.get("bayraklar") or [])
+    uyarilar: List[str] = list(gp_info.get("uyarilar") or [])
+    for u in rc_info.get("uyarilar") or []:
+        if u not in uyarilar:
+            uyarilar.append(u)
 
     # Likidite (25)
     if likidite >= 50000:
         puan += 25.0
-    elif likidite >= 10000:
-        puan += 15.0
     else:
-        puan += 5.0
+        puan += 15.0
 
     # 24s Hacim (25)
     if hacim_24s >= 100000:
@@ -182,105 +360,46 @@ def ucretsiz_puan_hesapla(
     else:
         puan += 5.0
 
-    # Honeypot kontrolü (30)
+    # Honeypot & Satış kontrolü (30)
     honeypot_var = bool(hp_info.get("is_honeypot")) or bool(gp_info.get("is_honeypot"))
     if hp_info.get("kontrol_edildi"):
         kaynaklar.append("Honeypot.is")
 
     if honeypot_var:
-        puan = min(puan, 20.0)
-        if "Honeypot" not in uyarilar:
+        puan = min(puan, 15.0)
+        if "HONEYPOT" not in uyarilar:
             uyarilar.insert(0, "HONEYPOT")
     else:
         puan += 30.0 if (hp_info.get("kontrol_edildi") or gp_info.get("kontrol_edildi")) else 15.0
 
-    # Sözleşme / yetki riski (20)
+    # Sözleşme / vergi / yetki / RugCheck riski (20)
+    guvenlik_aktif = bool(gp_info.get("kontrol_edildi")) or bool(rc_info.get("kontrol_edildi"))
     if gp_info.get("kontrol_edildi"):
         kaynaklar.append("GoPlus")
-        ceza = min(20.0, len(uyarilar) * 7.5)
+    if rc_info.get("kontrol_edildi"):
+        kaynaklar.append("RugCheck")
+
+    if guvenlik_aktif:
+        ceza = float(gp_info.get("ceza") or 0.0) + float(rc_info.get("ceza") or 0.0)
         puan += max(0.0, 20.0 - ceza)
     else:
         puan += 10.0
 
-    toplam = round(max(0.0, min(100.0, puan)), 1)
-    return toplam, "+".join(kaynaklar), uyarilar
+    toplam_skor = int(round(max(0.0, min(100.0, puan))))
 
+    alis_vergisi = hp_info.get("buy_tax") if hp_info.get("buy_tax") is not None else gp_info.get("buy_tax")
+    satis_vergisi = hp_info.get("sell_tax") if hp_info.get("sell_tax") is not None else gp_info.get("sell_tax")
 
-def yeni_coinleri_getir(adet: int = 5) -> List[Dict[str, Any]]:
-    profiller = requests.get(
-        "https://api.dexscreener.com/token-profiles/latest/v1",
-        headers=HEADERS,
-        timeout=TIMEOUT,
-    ).json()
-
-    if not isinstance(profiller, list):
-        return []
-
-    bulunanlar: List[Dict[str, Any]] = []
-    gorulen = set()
-
-    for item in profiller:
-        chain = str(item.get("chainId", "")).lower().strip()
-        adres = str(item.get("tokenAddress", "")).strip()
-        if not chain or not adres:
-            continue
-
-        anahtar = f"{chain}:{adres.lower()}"
-        if anahtar in gorulen:
-            continue
-        gorulen.add(anahtar)
-
-        try:
-            pairs_veri = requests.get(
-                f"https://api.dexscreener.com/token-pairs/v1/{chain}/{adres}",
-                headers=HEADERS,
-                timeout=TIMEOUT,
-            ).json()
-            pairs = pairs_veri if isinstance(pairs_veri, list) else (pairs_veri.get("pairs") or [])
-            if not pairs:
-                continue
-
-            en_iyi_havuz = max(
-                pairs,
-                key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0),
-            )
-            sembol = (en_iyi_havuz.get("baseToken") or {}).get("symbol") or adres[:6]
-            likidite = float((en_iyi_havuz.get("liquidity") or {}).get("usd") or 0)
-
-            hp_info = honeypot_sorgula(chain, adres)
-            gp_info = goplus_sorgula(chain, adres)
-            puan, kaynak_ozeti, uyarilar = ucretsiz_puan_hesapla(en_iyi_havuz, hp_info, gp_info)
-
-            bulunanlar.append({
-                "sembol": sembol,
-                "chain": chain,
-                "adres": adres,
-                "likidite": likidite,
-                "dex_puan": puan,
-                "kaynaklar": kaynak_ozeti,
-                "uyarilar": uyarilar,
-            })
-        except Exception:
-            continue
-
-        if len(bulunanlar) >= adet:
-            break
-        time.sleep(0.35)
-
-    return bulunanlar
-
-
-if __name__ == "__main__":
-    coinler = yeni_coinleri_getir(adet=5)
-    if not coinler:
-        telegram_gonder("ℹ️ Şu an kriterlere uyan yeni coin bulunamadı.")
-    else:
-        satirlar = ["🛡️ Ücretsiz Kaynaklı DEX Puan Raporu:"]
-        for c in coinler:
-            uyari_metni = f" | ⚠️ {', '.join(c['uyarilar'])}" if c["uyarilar"] else " | ✅ Kritik Uyarı Yok"
-            satirlar.append(
-                f"• {c['sembol']} ({c['chain']}) | Puan: {c['dex_puan']}/100 | "
-                f"Lik: ${c['likidite']:,.0f} | [{c['kaynaklar']}]{uyari_metni}\n  {c['adres']}"
-            )
-        telegram_gonder("\n".join(satirlar))
-    print("Ücretsiz kaynaklı tarama tamamlandı.")
+    return {
+        "coin_adi": coin_adi,
+        "sembol": sembol,
+        "chain": chain,
+        "adres": str(base_token.get("address") or "").strip(),
+        "skor": toplam_skor,
+        "likidite": likidite,
+        "hacim_5dk": hacim_5dk,
+        "alim_5dk": alim_5dk,
+        "satim_5dk": satim_5dk,
+        "toplam_islem_5dk": toplam_islem_5dk,
+        "alim_islem_orani": alim_islem_orani,
+        "hacim_likidite_orani": hacim_likidite_orani

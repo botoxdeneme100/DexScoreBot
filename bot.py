@@ -1,6 +1,6 @@
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Union
 from dotenv import load_dotenv
 import requests
 
@@ -11,8 +11,11 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GOPLUS_API_KEY = os.getenv("GOPLUS_API_KEY", "").strip()
 
 MIN_LIKIDITE_USD = 10000.0
+MIN_SKOR = 80
+MAX_RAPOR_ADEDI = 3
+MAX_TARAMA_ADEDI = 25
 TIMEOUT = 10
-HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.1"}
+HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.2"}
 
 EVM_CHAIN_IDS: Dict[str, str] = {
     "ethereum": "1",
@@ -462,7 +465,10 @@ def raporu_bicimlendir(c: Dict[str, Any]) -> str:
     return "\n".join(satirlar)
 
 
-def yeni_coinleri_getir(adet: int = 3) -> List[Dict[str, Any]]:
+def yeni_coinleri_getir(
+    max_rapor: int = MAX_RAPOR_ADEDI,
+    max_tarama: int = MAX_TARAMA_ADEDI,
+) -> List[Dict[str, Any]]:
     profiller = requests.get(
         "https://api.dexscreener.com/token-profiles/latest/v1",
         headers=HEADERS,
@@ -474,6 +480,7 @@ def yeni_coinleri_getir(adet: int = 3) -> List[Dict[str, Any]]:
 
     bulunanlar: List[Dict[str, Any]] = []
     gorulen = set()
+    taranan = 0
 
     for item in profiller:
         chain = str(item.get("chainId", "")).lower().strip()
@@ -485,6 +492,10 @@ def yeni_coinleri_getir(adet: int = 3) -> List[Dict[str, Any]]:
         if anahtar in gorulen:
             continue
         gorulen.add(anahtar)
+
+        taranan += 1
+        if taranan > max_tarama:
+            break
 
         try:
             pairs_veri = requests.get(
@@ -512,11 +523,15 @@ def yeni_coinleri_getir(adet: int = 3) -> List[Dict[str, Any]]:
             if not kayit["adres"]:
                 kayit["adres"] = adres
 
+            # Sadece 80 ve üzeri puan alan coinleri al
+            if kayit["skor"] < MIN_SKOR:
+                continue
+
             bulunanlar.append(kayit)
         except Exception:
             continue
 
-        if len(bulunanlar) >= adet:
+        if len(bulunanlar) >= max_rapor:
             break
         time.sleep(0.35)
 
@@ -524,11 +539,11 @@ def yeni_coinleri_getir(adet: int = 3) -> List[Dict[str, Any]]:
 
 
 if __name__ == "__main__":
-    coinler = yeni_coinleri_getir(adet=3)
-    if not coinler:
-        telegram_gonder("ℹ️ Şu an $10,000+ likidite kriterine uyan yeni coin bulunamadı.")
-    else:
+    coinler = yeni_coinleri_getir(max_rapor=MAX_RAPOR_ADEDI, max_tarama=MAX_TARAMA_ADEDI)
+    if coinler:
         for c in coinler:
             telegram_gonder(raporu_bicimlendir(c))
             time.sleep(0.5)
-    print("Görsel formatlı raporlar gönderildi.")
+        print(f"{len(coinler)} adet {MIN_SKOR}+ puanlı coin raporu gönderildi.")
+    else:
+        print(f"Şu an Likidite >= ${MIN_LIKIDITE_USD:,.0f} ve Skor >= {MIN_SKOR} kriterine uyan coin bulunamadı.")

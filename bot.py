@@ -12,7 +12,7 @@ GOPLUS_API_KEY = os.getenv("GOPLUS_API_KEY", "").strip()
 
 MIN_LIKIDITE_USD = 10000.0
 TIMEOUT = 10
-HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.0"}
+HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.1"}
 
 EVM_CHAIN_IDS: Dict[str, str] = {
     "ethereum": "1",
@@ -346,13 +346,11 @@ def puan_ve_metrik_hazirla(
         if u not in uyarilar:
             uyarilar.append(u)
 
-    # Likidite (25)
     if likidite >= 50000:
         puan += 25.0
     else:
         puan += 15.0
 
-    # 24s Hacim (25)
     if hacim_24s >= 100000:
         puan += 25.0
     elif hacim_24s >= 20000:
@@ -360,7 +358,6 @@ def puan_ve_metrik_hazirla(
     else:
         puan += 5.0
 
-    # Honeypot & Satış kontrolü (30)
     honeypot_var = bool(hp_info.get("is_honeypot")) or bool(gp_info.get("is_honeypot"))
     if hp_info.get("kontrol_edildi"):
         kaynaklar.append("Honeypot.is")
@@ -372,7 +369,6 @@ def puan_ve_metrik_hazirla(
     else:
         puan += 30.0 if (hp_info.get("kontrol_edildi") or gp_info.get("kontrol_edildi")) else 15.0
 
-    # Sözleşme / vergi / yetki / RugCheck riski (20)
     guvenlik_aktif = bool(gp_info.get("kontrol_edildi")) or bool(rc_info.get("kontrol_edildi"))
     if gp_info.get("kontrol_edildi"):
         kaynaklar.append("GoPlus")
@@ -402,4 +398,137 @@ def puan_ve_metrik_hazirla(
         "satim_5dk": satim_5dk,
         "toplam_islem_5dk": toplam_islem_5dk,
         "alim_islem_orani": alim_islem_orani,
-        "hacim_likidite_orani": hacim_likidite_orani
+        "hacim_likidite_orani": hacim_likidite_orani,
+        "parite_yasi_saat": parite_yasi_saat,
+        "alis_vergisi": alis_vergisi,
+        "satis_vergisi": satis_vergisi,
+        "open_source": gp_info.get("open_source"),
+        "kaynaklar": "+".join(kaynaklar),
+        "uyarilar": uyarilar,
+        "dex_url": dex_url,
+    }
+
+
+def raporu_bicimlendir(c: Dict[str, Any]) -> str:
+    parite_yasi_str = f"{c['parite_yasi_saat']:.2f} saat" if c["parite_yasi_saat"] is not None else "Bilinmiyor"
+    alis_vergi_str = f"%{c['alis_vergisi']:g}" if c["alis_vergisi"] is not None else "Bilinmiyor"
+    satis_vergi_str = f"%{c['satis_vergisi']:g}" if c["satis_vergisi"] is not None else "Bilinmiyor"
+
+    satirlar = [
+        f"🪙 Coin: {c['coin_adi']}",
+        f"🏷️ Symbol: {c['sembol']} ({c['chain']})",
+        f"⭐ Skor: {c['skor']}/100",
+        f"💧 Likidite: ${c['likidite']:,.2f}",
+        f"📊 5 DK Hacim: ${c['hacim_5dk']:,.2f}",
+        f"🟢 Alim islemi: {c['alim_5dk']}",
+        f"🔴 Satim islemi: {c['satim_5dk']}",
+        f"📈 Alim islem orani: %{c['alim_islem_orani']:.1f}",
+        f"📊 Hacim/Likidite: %{c['hacim_likidite_orani']:.2f}",
+        f"⏱️ Parite yasi: {parite_yasi_str}",
+        "",
+        "🐳 ISLEM OZETI (5 DK)",
+        f"Son 5 dk islem sayisi: {c['toplam_islem_5dk']}",
+        f"Son 5 dk hacim: ${c['hacim_5dk']:,.2f}",
+        f"Islem bazli alim orani: %{c['alim_islem_orani']:.1f}",
+        f"Kaynaklar: {c['kaynaklar']}",
+        "Not: Acik API verisiyle ozetlenir; holder veya bagimsiz yatirimci kaniti degildir.",
+        "",
+        "🔒 GUVENLIK KONTROLU",
+        f"✅ Alis vergisi: {alis_vergi_str}",
+        f"✅ Satis vergisi: {satis_vergi_str}",
+    ]
+
+    if c["open_source"] is False:
+        satirlar.append("⚠️ KONTRAT KAYNAK KODU ACIK DEGIL")
+
+    for u in c["uyarilar"]:
+        if u != "KONTRAT KAYNAK KODU ACIK DEGIL":
+            satirlar.append(f"⚠️ {u}")
+
+    if c["open_source"] is not False and not c["uyarilar"]:
+        satirlar.append("✅ Kritik guvenlik uyarisi bulunmadi")
+
+    satirlar.extend([
+        "",
+        "📄 Token kontratti:",
+        c["adres"],
+        "",
+        f"🔗 DexScreener: {c['dex_url']}",
+        "",
+        "⚠️ Guvenlik kontrolleri kesin garanti degildir.",
+        "⚠️ Otomatik alim yapilmaz. Yatirim tavsiyesi degildir.",
+    ])
+
+    return "\n".join(satirlar)
+
+
+def yeni_coinleri_getir(adet: int = 3) -> List[Dict[str, Any]]:
+    profiller = requests.get(
+        "https://api.dexscreener.com/token-profiles/latest/v1",
+        headers=HEADERS,
+        timeout=TIMEOUT,
+    ).json()
+
+    if not isinstance(profiller, list):
+        return []
+
+    bulunanlar: List[Dict[str, Any]] = []
+    gorulen = set()
+
+    for item in profiller:
+        chain = str(item.get("chainId", "")).lower().strip()
+        adres = str(item.get("tokenAddress", "")).strip()
+        if not chain or not adres:
+            continue
+
+        anahtar = f"{chain}:{adres.lower()}"
+        if anahtar in gorulen:
+            continue
+        gorulen.add(anahtar)
+
+        try:
+            pairs_veri = requests.get(
+                f"https://api.dexscreener.com/token-pairs/v1/{chain}/{adres}",
+                headers=HEADERS,
+                timeout=TIMEOUT,
+            ).json()
+            pairs = pairs_veri if isinstance(pairs_veri, list) else (pairs_veri.get("pairs") or [])
+            if not pairs:
+                continue
+
+            en_iyi_havuz = max(
+                pairs,
+                key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0),
+            )
+            likidite = float((en_iyi_havuz.get("liquidity") or {}).get("usd") or 0)
+
+            if likidite < MIN_LIKIDITE_USD:
+                continue
+
+            hp_info = honeypot_sorgula(chain, adres)
+            gp_info = goplus_sorgula(chain, adres)
+            rc_info = rugcheck_sorgula(chain, adres)
+            kayit = puan_ve_metrik_hazirla(en_iyi_havuz, hp_info, gp_info, rc_info)
+            if not kayit["adres"]:
+                kayit["adres"] = adres
+
+            bulunanlar.append(kayit)
+        except Exception:
+            continue
+
+        if len(bulunanlar) >= adet:
+            break
+        time.sleep(0.35)
+
+    return bulunanlar
+
+
+if __name__ == "__main__":
+    coinler = yeni_coinleri_getir(adet=3)
+    if not coinler:
+        telegram_gonder("ℹ️ Şu an $10,000+ likidite kriterine uyan yeni coin bulunamadı.")
+    else:
+        for c in coinler:
+            telegram_gonder(raporu_bicimlendir(c))
+            time.sleep(0.5)
+    print("Görsel formatlı raporlar gönderildi.")

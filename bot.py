@@ -1,6 +1,6 @@
 import os
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Union
 from dotenv import load_dotenv
 import requests
 
@@ -12,20 +12,34 @@ TIMEOUT = 10
 HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/1.0"}
 
 
+def _cozumlenen_chat_id(ham_id: str) -> Union[int, str]:
+    temiz = ham_id.strip()
+    if temiz.lstrip("-").isdigit():
+        return int(temiz)
+    return temiz
+
+
 def telegram_gonder(mesaj: str) -> None:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         raise ValueError("TELEGRAM_BOT_TOKEN veya TELEGRAM_CHAT_ID eksik.")
 
+    metin = (mesaj or "").strip() or "ℹ️ Gönderilecek mesaj içeriği boştu."
+    chat_id = _cozumlenen_chat_id(TELEGRAM_CHAT_ID)
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+
     yanit = requests.post(
         url,
         json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": mesaj,
+            "chat_id": chat_id,
+            "text": metin,
             "disable_web_page_preview": True,
         },
         timeout=TIMEOUT,
     )
+
+    if not yanit.ok:
+        print(f"TELEGRAM HATA DETAYI ({yanit.status_code}): {yanit.text}")
+
     yanit.raise_for_status()
 
 

@@ -27,6 +27,14 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
+      - name: Gorulen token gecmisini yukle
+        uses: actions/cache@v4
+        with:
+          path: gorulen_tokenler.json
+          key: seen-tokens-${{ github.run_id }}
+          restore-keys: |
+            seen-tokens-
+
       - name: Bagimliliklari yukle
         run: |
           python -m pip install --upgrade pip
@@ -41,4 +49,5 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GOPLUS_API_KEY: ${{ secrets.GOPLUS_API_KEY }}
+          SEEN_TOKENS_FILE: gorulen_tokenler.json
         run: python bot.py

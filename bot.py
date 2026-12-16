@@ -12,11 +12,12 @@ GOPLUS_API_KEY = os.getenv("GOPLUS_API_KEY", "").strip()
 
 MIN_LIKIDITE_USD = 10000.0
 MIN_SKOR = 80
+MAX_SKOR_KRITIK_RISK = 79  # Kritik yoğunlaşma/yetki riski varsa 80+ barajına çıkamaz
 MAX_VERGI_YUZDE = 0.0  # Alım veya satım vergisi > 0 ise otomatik ele
 MAX_RAPOR_ADEDI = 3
-MAX_TARAMA_ADEDI = 35  # Eleme sıkılaştığı için tarama havuzu biraz genişletildi
+MAX_TARAMA_ADEDI = 35
 TIMEOUT = 10
-HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.4"}
+HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.7"}
 
 EVM_CHAIN_IDS: Dict[str, str] = {
     "ethereum": "1",
@@ -34,6 +35,24 @@ ZERO_ADDRESSES = {
     "0x0000000000000000000000000000000000000000",
     "0x000000000000000000000000000000000000dead",
 }
+
+YOGUNLASMA_ANAHTARLARI = (
+    "whale",
+    "insider",
+    "concentrat",
+    "top holder",
+    "holder",
+    "lp",
+    "liquidity",
+    "dev",
+    "creator",
+    "authority",
+    "mint",
+    "freeze",
+    "high",
+    "danger",
+    "critical",
+)
 
 
 def _flag_aktif_mi(val: Any) -> bool:
@@ -122,6 +141,7 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
         "open_source": None,
         "uyarilar": [],
         "ceza": 0.0,
+        "kritik_risk": False,
     }
 
     try:
@@ -142,16 +162,19 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
 
             uyarilar: List[str] = []
             ceza = 0.0
+            kritik_risk = False
 
             if _flag_aktif_mi((info.get("mintable") or {}).get("status")):
-                uyarilar.append("Mint Açık")
-                ceza += 8.0
+                uyarilar.append("Mint Açık (Arz Artabilir)")
+                ceza += 14.0
+                kritik_risk = True
             if _flag_aktif_mi((info.get("freezeable") or {}).get("status")):
-                uyarilar.append("Freeze Yetkisi")
-                ceza += 8.0
+                uyarilar.append("Freeze Yetkisi Açık")
+                ceza += 14.0
+                kritik_risk = True
             if _flag_aktif_mi((info.get("metadata_mutable") or {}).get("metadataModifiable")):
                 uyarilar.append("Metadata Değişebilir")
-                ceza += 4.0
+                ceza += 7.0
 
             return {
                 "kontrol_edildi": True,
@@ -160,7 +183,8 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
                 "sell_tax": 0.0,
                 "open_source": None,
                 "uyarilar": uyarilar,
-                "ceza": min(25.0, ceza),
+                "ceza": min(32.0, ceza),
+                "kritik_risk": kritik_risk,
             }
 
         chain_id = EVM_CHAIN_IDS.get(chain.lower())
@@ -183,6 +207,7 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
 
         uyarilar = []
         ceza = 0.0
+        kritik_risk = False
 
         is_hp = _flag_aktif_mi(info.get("is_honeypot"))
         cannot_sell = _flag_aktif_mi(info.get("cannot_sell_all"))
@@ -193,48 +218,60 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
         if is_hp:
             uyarilar.append("HONEYPOT")
             ceza += 30.0
+            kritik_risk = True
         if cannot_sell:
             uyarilar.append("Satış Engeli")
             ceza += 20.0
+            kritik_risk = True
         if (buy_tax or 0.0) > MAX_VERGI_YUZDE or (sell_tax or 0.0) > MAX_VERGI_YUZDE:
             uyarilar.append(f"Vergi A:{buy_tax or 0:g}%/S:{sell_tax or 0:g}%")
             ceza += 12.0 if max(buy_tax or 0.0, sell_tax or 0.0) < 50.0 else 25.0
+            kritik_risk = True
         if _flag_aktif_mi(info.get("slippage_modifiable")):
             uyarilar.append("Vergi Değişebilir")
-            ceza += 6.0
+            ceza += 8.0
         if _flag_aktif_mi(info.get("transfer_pausable")):
             uyarilar.append("Transfer Durdurulabilir")
-            ceza += 7.0
+            ceza += 10.0
+            kritik_risk = True
         if _flag_aktif_mi(info.get("is_mintable")):
             uyarilar.append("Mint Açık")
-            ceza += 8.0
+            ceza += 14.0
+            kritik_risk = True
         if _flag_aktif_mi(info.get("is_proxy")):
             uyarilar.append("Proxy")
-            ceza += 4.0
+            ceza += 6.0
         if _flag_aktif_mi(info.get("is_blacklisted")):
             uyarilar.append("Blacklist")
-            ceza += 6.0
+            ceza += 10.0
+            kritik_risk = True
         if _flag_aktif_mi(info.get("is_whitelisted")):
             uyarilar.append("Whitelist")
-            ceza += 3.0
+            ceza += 4.0
         if _flag_aktif_mi(info.get("can_take_back_ownership")):
             uyarilar.append("Sahiplik Geri Alınabilir")
-            ceza += 8.0
+            ceza += 14.0
+            kritik_risk = True
         if _flag_aktif_mi(info.get("balance_mutable")):
             uyarilar.append("Bakiye Değiştirilebilir")
-            ceza += 10.0
+            ceza += 16.0
+            kritik_risk = True
         if _flag_aktif_mi(info.get("trading_cooldown")):
             uyarilar.append("Cooldown Aktif")
-            ceza += 3.0
+            ceza += 4.0
 
         owner_addr = str(info.get("owner_address") or "").strip().lower()
+        owner_renounced = True
         if owner_addr and owner_addr not in ZERO_ADDRESSES:
             uyarilar.append("Ownership Renounced Değil")
-            ceza += 4.0
+            ceza += 8.0
+            owner_renounced = False
 
         if not open_source:
             uyarilar.append("KONTRAT KAYNAK KODU ACIK DEGIL")
-            ceza += 6.0
+            ceza += 10.0
+            if not owner_renounced:
+                kritik_risk = True
 
         return {
             "kontrol_edildi": True,
@@ -243,7 +280,8 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
             "sell_tax": sell_tax,
             "open_source": open_source,
             "uyarilar": uyarilar,
-            "ceza": min(35.0, ceza),
+            "ceza": min(45.0, ceza),
+            "kritik_risk": kritik_risk,
         }
     except Exception:
         return base_out
@@ -251,7 +289,7 @@ def goplus_sorgula(chain: str, adres: str) -> Dict[str, Any]:
 
 def rugcheck_sorgula(chain: str, adres: str) -> Dict[str, Any]:
     if chain.lower() != "solana" or not adres:
-        return {"kontrol_edildi": False, "uyarilar": [], "ceza": 0.0}
+        return {"kontrol_edildi": False, "uyarilar": [], "ceza": 0.0, "kritik_risk": False}
 
     endpoints = [
         f"https://api.rugcheck.xyz/v1/tokens/{adres}/report",
@@ -270,6 +308,7 @@ def rugcheck_sorgula(chain: str, adres: str) -> Dict[str, Any]:
 
             uyarilar: List[str] = []
             ceza = 0.0
+            kritik_risk = False
 
             raw_score = data.get("score_normalised")
             if raw_score is None:
@@ -280,31 +319,42 @@ def rugcheck_sorgula(chain: str, adres: str) -> Dict[str, Any]:
                     skor_val = float(raw_score)
                     if skor_val >= 5000 or (0 <= skor_val <= 100 and skor_val >= 50):
                         uyarilar.append(f"RugCheck Yüksek Risk ({skor_val:g})")
-                        ceza += 12.0
+                        ceza += 16.0
+                        kritik_risk = True
                     elif skor_val >= 1000 or (0 <= skor_val <= 100 and skor_val >= 25):
                         uyarilar.append(f"RugCheck Orta Risk ({skor_val:g})")
-                        ceza += 6.0
+                        ceza += 8.0
                 except Exception:
                     pass
 
             risks = data.get("risks")
             if isinstance(risks, list):
-                for r in risks[:3]:
+                for r in risks[:4]:
                     if isinstance(r, dict):
-                        ad = str(r.get("name") or r.get("level") or "").strip()
-                        if ad and ad not in uyarilar:
-                            uyarilar.append(f"RC: {ad}")
-                            ceza += 4.0
+                        ad = str(r.get("name") or "").strip()
+                        seviye = str(r.get("level") or "").strip()
+                        etiket = ad or seviye
+                        if etiket:
+                            kayit_metni = f"RC: {etiket}" if not ad or not seviye else f"RC: {ad} ({seviye})"
+                            if kayit_metni not in uyarilar:
+                                uyarilar.append(kayit_metni)
+                            birlesik = f"{ad} {seviye}".lower()
+                            if any(k in birlesik for k in YOGUNLASMA_ANAHTARLARI):
+                                ceza += 7.0
+                                kritik_risk = True
+                            else:
+                                ceza += 4.0
 
             return {
                 "kontrol_edildi": True,
                 "uyarilar": uyarilar[:4],
-                "ceza": min(18.0, ceza),
+                "ceza": min(26.0, ceza),
+                "kritik_risk": kritik_risk,
             }
         except Exception:
             continue
 
-    return {"kontrol_edildi": False, "uyarilar": [], "ceza": 0.0}
+    return {"kontrol_edildi": False, "uyarilar": [], "ceza": 0.0, "kritik_risk": False}
 
 
 def puan_ve_metrik_hazirla(
@@ -322,7 +372,7 @@ def puan_ve_metrik_hazirla(
     if not dex_url and chain and pair_adres:
         dex_url = f"https://dexscreener.com/{chain}/{pair_adres}"
 
-    # 1. TAM DOĞRULAMA KONTROLÜ: Güvenlik kaynakları yanıt vermediyse veya eksikse doğrudan ele
+    # 1. TAM DOĞRULAMA KONTROLÜ
     if chain == "solana":
         if not (gp_info.get("kontrol_edildi") and rc_info.get("kontrol_edildi")):
             return None
@@ -333,16 +383,13 @@ def puan_ve_metrik_hazirla(
             return None
         alis_vergisi = hp_info.get("buy_tax") if hp_info.get("buy_tax") is not None else gp_info.get("buy_tax")
         satis_vergisi = hp_info.get("sell_tax") if hp_info.get("sell_tax") is not None else gp_info.get("sell_tax")
-        # Vergi bilgisi okunamadıysa (None) veya 0'dan büyükse doğrudan ele
         if alis_vergisi is None or satis_vergisi is None:
             return None
         if alis_vergisi > MAX_VERGI_YUZDE or satis_vergisi > MAX_VERGI_YUZDE:
             return None
     else:
-        # Desteklenmeyen ağlarda güvenlik ve vergi tam doğrulanamayacağı için ele
         return None
 
-    # Honeypot veya satış engeli varsa doğrudan ele
     if bool(hp_info.get("is_honeypot")) or bool(gp_info.get("is_honeypot")):
         return None
 
@@ -388,12 +435,12 @@ def puan_ve_metrik_hazirla(
     else:
         puan += 5.0
 
-    # Honeypot & Satış Güvenliği (30 - tam doğrulandığı ve temiz olduğu için tam puan)
+    # Honeypot & Satış Güvenliği (30)
     if hp_info.get("kontrol_edildi"):
         kaynaklar.append("Honeypot.is")
     puan += 30.0
 
-    # Sözleşme / Yetki / RugCheck Riski (20 - tam doğrulandığı için sadece gerçek cezalar düşülür)
+    # Sözleşme / Yetki / Cüzdan Yoğunlaşması & RugCheck Riski (20)
     if gp_info.get("kontrol_edildi"):
         kaynaklar.append("GoPlus")
     if rc_info.get("kontrol_edildi"):
@@ -401,6 +448,36 @@ def puan_ve_metrik_hazirla(
 
     ceza = float(gp_info.get("ceza") or 0.0) + float(rc_info.get("ceza") or 0.0)
     puan += max(0.0, 20.0 - ceza)
+
+    kritik_risk = bool(gp_info.get("kritik_risk")) or bool(rc_info.get("kritik_risk"))
+
+    # Sahiplik devredilmemiş + ek yoğunlaşma/yetki uyarısı varsa doğrudan puan kır
+    sahiplik_acik = any("Ownership Renounced Değil" in x for x in uyarilar)
+    yogunlasma_veya_yetki = any(
+        any(k in x.lower() for k in ("rc:", "mint", "freeze", "bakiye", "sahiplik geri", "blacklist", "transfer durdur"))
+        for x in uyarilar
+    )
+    if sahiplik_acik and yogunlasma_veya_yetki:
+        puan -= 10.0
+        kritik_risk = True
+
+    # 2. İŞLEM KALİTESİ VE ALIM BASKISI (5 DK)
+    if toplam_islem_5dk == 0 or hacim_5dk <= 0:
+        puan -= 5.0
+        uyarilar.append("5dk İşlem/Hacim Düşük")
+    else:
+        if toplam_islem_5dk < 5:
+            puan -= 5.0
+            uyarilar.append(f"5dk Az İşlem ({toplam_islem_5dk})")
+        if alim_islem_orani < 45.0:
+            puan -= 6.0
+            uyarilar.append(f"Satış Baskısı Yüksek (Alım %{alim_islem_orani:.1f})")
+        elif alim_islem_orani >= 55.0 and toplam_islem_5dk >= 5:
+            puan += 2.0
+
+    # Kritik yoğunlaşma/yetki riski varsa 80+ skora çıkmasını engelle
+    if kritik_risk:
+        puan = min(puan, float(MAX_SKOR_KRITIK_RISK))
 
     toplam_skor = int(round(max(0.0, min(100.0, puan))))
 
@@ -534,7 +611,7 @@ def yeni_coinleri_getir(
             hp_info = honeypot_sorgula(chain, adres)
             gp_info = goplus_sorgula(chain, adres)
             rc_info = rugcheck_sorgula(chain, adres)
-            
+
             kayit = puan_ve_metrik_hazirla(en_iyi_havuz, hp_info, gp_info, rc_info)
             if kayit is None:
                 continue

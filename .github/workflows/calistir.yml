@@ -48,4 +48,5 @@ jobs:
           GOPLUS_APP_SECRET: ${{ secrets.GOPLUS_APP_SECRET }}
           SEEN_TOKENS_FILE: gorulen_tokenler.json
           SOLSNIFFER_API_KEY: ${{ secrets.SOLSNIFFER_API_KEY }}
+          CYBERSCOPE_API_KEY: ${{ secrets.CYBERSCOPE_API_KEY }}
         run: python bot.py

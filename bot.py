@@ -14,9 +14,9 @@ MIN_LIKIDITE_USD = 10000.0
 MIN_SKOR = 80
 MAX_VERGI_YUZDE = 0.0  # Alım veya satım vergisi > 0 ise otomatik ele
 MAX_RAPOR_ADEDI = 3
-MAX_TARAMA_ADEDI = 25
+MAX_TARAMA_ADEDI = 35  # Eleme sıkılaştığı için tarama havuzu biraz genişletildi
 TIMEOUT = 10
-HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.3"}
+HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.4"}
 
 EVM_CHAIN_IDS: Dict[str, str] = {
     "ethereum": "1",
@@ -312,7 +312,7 @@ def puan_ve_metrik_hazirla(
     hp_info: Dict[str, Any],
     gp_info: Dict[str, Any],
     rc_info: Dict[str, Any],
-) -> Dict[str, Any]:
+) -> Optional[Dict[str, Any]]:
     base_token = pair.get("baseToken") or {}
     coin_adi = str(base_token.get("name") or base_token.get("symbol") or "Bilinmiyor").strip()
     sembol = str(base_token.get("symbol") or "TOKEN").strip()
@@ -321,6 +321,30 @@ def puan_ve_metrik_hazirla(
     dex_url = str(pair.get("url") or "").strip()
     if not dex_url and chain and pair_adres:
         dex_url = f"https://dexscreener.com/{chain}/{pair_adres}"
+
+    # 1. TAM DOĞRULAMA KONTROLÜ: Güvenlik kaynakları yanıt vermediyse veya eksikse doğrudan ele
+    if chain == "solana":
+        if not (gp_info.get("kontrol_edildi") and rc_info.get("kontrol_edildi")):
+            return None
+        alis_vergisi: Optional[float] = 0.0
+        satis_vergisi: Optional[float] = 0.0
+    elif chain in EVM_CHAIN_IDS:
+        if not (hp_info.get("kontrol_edildi") and gp_info.get("kontrol_edildi")):
+            return None
+        alis_vergisi = hp_info.get("buy_tax") if hp_info.get("buy_tax") is not None else gp_info.get("buy_tax")
+        satis_vergisi = hp_info.get("sell_tax") if hp_info.get("sell_tax") is not None else gp_info.get("sell_tax")
+        # Vergi bilgisi okunamadıysa (None) veya 0'dan büyükse doğrudan ele
+        if alis_vergisi is None or satis_vergisi is None:
+            return None
+        if alis_vergisi > MAX_VERGI_YUZDE or satis_vergisi > MAX_VERGI_YUZDE:
+            return None
+    else:
+        # Desteklenmeyen ağlarda güvenlik ve vergi tam doğrulanamayacağı için ele
+        return None
+
+    # Honeypot veya satış engeli varsa doğrudan ele
+    if bool(hp_info.get("is_honeypot")) or bool(gp_info.get("is_honeypot")):
+        return None
 
     likidite = float((pair.get("liquidity") or {}).get("usd") or 0)
     hacim_5dk = float((pair.get("volume") or {}).get("m5") or 0)
@@ -343,14 +367,6 @@ def puan_ve_metrik_hazirla(
         except Exception:
             parite_yasi_saat = None
 
-    alis_vergisi = hp_info.get("buy_tax") if hp_info.get("buy_tax") is not None else gp_info.get("buy_tax")
-    satis_vergisi = hp_info.get("sell_tax") if hp_info.get("sell_tax") is not None else gp_info.get("sell_tax")
-
-    vergi_elenmeli = bool(
-        (alis_vergisi is not None and alis_vergisi > MAX_VERGI_YUZDE)
-        or (satis_vergisi is not None and satis_vergisi > MAX_VERGI_YUZDE)
-    )
-
     puan = 0.0
     kaynaklar = ["DEXScreener"]
     uyarilar: List[str] = list(gp_info.get("uyarilar") or [])
@@ -358,11 +374,13 @@ def puan_ve_metrik_hazirla(
         if u not in uyarilar:
             uyarilar.append(u)
 
+    # Likidite (25)
     if likidite >= 50000:
         puan += 25.0
     else:
         puan += 15.0
 
+    # 24s Hacim (25)
     if hacim_24s >= 100000:
         puan += 25.0
     elif hacim_24s >= 20000:
@@ -370,28 +388,19 @@ def puan_ve_metrik_hazirla(
     else:
         puan += 5.0
 
-    honeypot_var = bool(hp_info.get("is_honeypot")) or bool(gp_info.get("is_honeypot"))
+    # Honeypot & Satış Güvenliği (30 - tam doğrulandığı ve temiz olduğu için tam puan)
     if hp_info.get("kontrol_edildi"):
         kaynaklar.append("Honeypot.is")
+    puan += 30.0
 
-    if honeypot_var:
-        puan = min(puan, 15.0)
-        if "HONEYPOT" not in uyarilar:
-            uyarilar.insert(0, "HONEYPOT")
-    else:
-        puan += 30.0 if (hp_info.get("kontrol_edildi") or gp_info.get("kontrol_edildi")) else 15.0
-
-    guvenlik_aktif = bool(gp_info.get("kontrol_edildi")) or bool(rc_info.get("kontrol_edildi"))
+    # Sözleşme / Yetki / RugCheck Riski (20 - tam doğrulandığı için sadece gerçek cezalar düşülür)
     if gp_info.get("kontrol_edildi"):
         kaynaklar.append("GoPlus")
     if rc_info.get("kontrol_edildi"):
         kaynaklar.append("RugCheck")
 
-    if guvenlik_aktif:
-        ceza = float(gp_info.get("ceza") or 0.0) + float(rc_info.get("ceza") or 0.0)
-        puan += max(0.0, 20.0 - ceza)
-    else:
-        puan += 10.0
+    ceza = float(gp_info.get("ceza") or 0.0) + float(rc_info.get("ceza") or 0.0)
+    puan += max(0.0, 20.0 - ceza)
 
     toplam_skor = int(round(max(0.0, min(100.0, puan))))
 
@@ -411,7 +420,6 @@ def puan_ve_metrik_hazirla(
         "parite_yasi_saat": parite_yasi_saat,
         "alis_vergisi": alis_vergisi,
         "satis_vergisi": satis_vergisi,
-        "vergi_elenmeli": vergi_elenmeli,
         "open_source": gp_info.get("open_source"),
         "kaynaklar": "+".join(kaynaklar),
         "uyarilar": uyarilar,
@@ -421,8 +429,8 @@ def puan_ve_metrik_hazirla(
 
 def raporu_bicimlendir(c: Dict[str, Any]) -> str:
     parite_yasi_str = f"{c['parite_yasi_saat']:.2f} saat" if c["parite_yasi_saat"] is not None else "Bilinmiyor"
-    alis_vergi_str = f"%{c['alis_vergisi']:g}" if c["alis_vergisi"] is not None else "Bilinmiyor"
-    satis_vergi_str = f"%{c['satis_vergisi']:g}" if c["satis_vergisi"] is not None else "Bilinmiyor"
+    alis_vergi_str = f"%{c['alis_vergisi']:g}"
+    satis_vergi_str = f"%{c['satis_vergisi']:g}"
 
     satirlar = [
         f"🪙 Coin: {c['coin_adi']}",
@@ -441,7 +449,7 @@ def raporu_bicimlendir(c: Dict[str, Any]) -> str:
         f"Son 5 dk hacim: ${c['hacim_5dk']:,.2f}",
         f"Islem bazli alim orani: %{c['alim_islem_orani']:.1f}",
         f"Kaynaklar: {c['kaynaklar']}",
-        "Not: Acik API verisiyle ozetlenir; holder veya bagimsiz yatirimci kaniti degildir.",
+        "Not: Tam dogrulanmis API verisiyle ozetlenir; holder veya bagimsiz yatirimci kaniti degildir.",
         "",
         "🔒 GUVENLIK KONTROLU",
         f"✅ Alis vergisi: {alis_vergi_str}",
@@ -526,15 +534,14 @@ def yeni_coinleri_getir(
             hp_info = honeypot_sorgula(chain, adres)
             gp_info = goplus_sorgula(chain, adres)
             rc_info = rugcheck_sorgula(chain, adres)
+            
             kayit = puan_ve_metrik_hazirla(en_iyi_havuz, hp_info, gp_info, rc_info)
+            if kayit is None:
+                continue
+
             if not kayit["adres"]:
                 kayit["adres"] = adres
 
-            # Alım veya satım vergisi > 0 ise otomatik ele
-            if kayit["vergi_elenmeli"]:
-                continue
-
-            # Sadece 80 ve üzeri puan alan coinleri al
             if kayit["skor"] < MIN_SKOR:
                 continue
 
@@ -555,9 +562,9 @@ if __name__ == "__main__":
         for c in coinler:
             telegram_gonder(raporu_bicimlendir(c))
             time.sleep(0.5)
-        print(f"{len(coinler)} adet uygun coin raporu gönderildi.")
+        print(f"{len(coinler)} adet tam dogrulanmis ve yuksek puanli coin raporu gonderildi.")
     else:
         print(
-            f"Şu an Likidite >= ${MIN_LIKIDITE_USD:,.0f}, "
-            f"Skor >= {MIN_SKOR} ve Vergi <= %{MAX_VERGI_YUZDE:g} kriterine uyan coin bulunamadı."
+            f"Su an tam dogrulanmis, Likidite >= ${MIN_LIKIDITE_USD:,.0f}, "
+            f"Skor >= {MIN_SKOR} ve Vergi = %0 kriterine uyan coin bulunamadi."
         )

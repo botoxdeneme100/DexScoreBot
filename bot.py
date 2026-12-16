@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from typing import Any, Dict, List, Optional, Union
@@ -16,8 +17,10 @@ MAX_SKOR_KRITIK_RISK = 79  # Kritik yoğunlaşma/yetki riski varsa 80+ barajına
 MAX_VERGI_YUZDE = 0.0  # Alım veya satım vergisi > 0 ise otomatik ele
 MAX_RAPOR_ADEDI = 3
 MAX_TARAMA_ADEDI = 35
+TEKRAR_BEKLEME_SAAT = 24.0  # Aynı token bu süre içinde tekrar bildirilmez
+GECE_KAYIT_DOSYASI = os.getenv("SEEN_TOKENS_FILE", "gorulen_tokenler.json").strip() or "gorulen_tokenler.json"
 TIMEOUT = 10
-HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.7"}
+HEADERS = {"Accept": "application/json", "User-Agent": "DexScoreBot/3.8"}
 
 EVM_CHAIN_IDS: Dict[str, str] = {
     "ethereum": "1",
@@ -74,6 +77,43 @@ def _cozumlenen_chat_id(ham_id: str) -> Union[int, str]:
     if temiz.lstrip("-").isdigit():
         return int(temiz)
     return temiz
+
+
+def _token_anahtari(chain: str, adres: str) -> str:
+    return f"{chain.strip().lower()}:{adres.strip().lower()}"
+
+
+def gorulen_tokenleri_yukle(dosya_yolu: str = GECE_KAYIT_DOSYASI) -> Dict[str, float]:
+    simdi = time.time()
+    gecerli_sure = TEKRAR_BEKLEME_SAAT * 3600.0
+    kayitlar: Dict[str, float] = {}
+
+    if not os.path.exists(dosya_yolu):
+        return kayitlar
+
+    try:
+        with open(dosya_yolu, "r", encoding="utf-8") as f:
+            ham = json.load(f)
+        if isinstance(ham, dict):
+            for anahtar, ts in ham.items():
+                try:
+                    ts_float = float(ts)
+                    if (simdi - ts_float) < gecerli_sure:
+                        kayitlar[str(anahtar).lower()] = ts_float
+                except Exception:
+                    continue
+    except Exception:
+        return {}
+
+    return kayitlar
+
+
+def gorulen_tokenleri_kaydet(kayitlar: Dict[str, float], dosya_yolu: str = GECE_KAYIT_DOSYASI) -> None:
+    try:
+        with open(dosya_yolu, "w", encoding="utf-8") as f:
+            json.dump(kayitlar, f, indent=2, sort_keys=True)
+    except Exception as exc:
+        print(f"KAYIT DOSYASI UYARISI ({dosya_yolu}): {exc}")
 
 
 def telegram_gonder(mesaj: str) -> None:
@@ -372,7 +412,6 @@ def puan_ve_metrik_hazirla(
     if not dex_url and chain and pair_adres:
         dex_url = f"https://dexscreener.com/{chain}/{pair_adres}"
 
-    # 1. TAM DOĞRULAMA KONTROLÜ
     if chain == "solana":
         if not (gp_info.get("kontrol_edildi") and rc_info.get("kontrol_edildi")):
             return None
@@ -421,13 +460,11 @@ def puan_ve_metrik_hazirla(
         if u not in uyarilar:
             uyarilar.append(u)
 
-    # Likidite (25)
     if likidite >= 50000:
         puan += 25.0
     else:
         puan += 15.0
 
-    # 24s Hacim (25)
     if hacim_24s >= 100000:
         puan += 25.0
     elif hacim_24s >= 20000:
@@ -435,12 +472,10 @@ def puan_ve_metrik_hazirla(
     else:
         puan += 5.0
 
-    # Honeypot & Satış Güvenliği (30)
     if hp_info.get("kontrol_edildi"):
         kaynaklar.append("Honeypot.is")
     puan += 30.0
 
-    # Sözleşme / Yetki / Cüzdan Yoğunlaşması & RugCheck Riski (20)
     if gp_info.get("kontrol_edildi"):
         kaynaklar.append("GoPlus")
     if rc_info.get("kontrol_edildi"):
@@ -451,7 +486,6 @@ def puan_ve_metrik_hazirla(
 
     kritik_risk = bool(gp_info.get("kritik_risk")) or bool(rc_info.get("kritik_risk"))
 
-    # Sahiplik devredilmemiş + ek yoğunlaşma/yetki uyarısı varsa doğrudan puan kır
     sahiplik_acik = any("Ownership Renounced Değil" in x for x in uyarilar)
     yogunlasma_veya_yetki = any(
         any(k in x.lower() for k in ("rc:", "mint", "freeze", "bakiye", "sahiplik geri", "blacklist", "transfer durdur"))
@@ -461,7 +495,6 @@ def puan_ve_metrik_hazirla(
         puan -= 10.0
         kritik_risk = True
 
-    # 2. İŞLEM KALİTESİ VE ALIM BASKISI (5 DK)
     if toplam_islem_5dk == 0 or hacim_5dk <= 0:
         puan -= 5.0
         uyarilar.append("5dk İşlem/Hacim Düşük")
@@ -475,7 +508,6 @@ def puan_ve_metrik_hazirla(
         elif alim_islem_orani >= 55.0 and toplam_islem_5dk >= 5:
             puan += 2.0
 
-    # Kritik yoğunlaşma/yetki riski varsa 80+ skora çıkmasını engelle
     if kritik_risk:
         puan = min(puan, float(MAX_SKOR_KRITIK_RISK))
 
@@ -560,6 +592,7 @@ def raporu_bicimlendir(c: Dict[str, Any]) -> str:
 def yeni_coinleri_getir(
     max_rapor: int = MAX_RAPOR_ADEDI,
     max_tarama: int = MAX_TARAMA_ADEDI,
+    gorulenler: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     profiller = requests.get(
         "https://api.dexscreener.com/token-profiles/latest/v1",
@@ -570,8 +603,9 @@ def yeni_coinleri_getir(
     if not isinstance(profiller, list):
         return []
 
+    aktif_gorulenler = gorulenler if gorulenler is not None else {}
     bulunanlar: List[Dict[str, Any]] = []
-    gorulen = set()
+    gorulen_tur = set()
     taranan = 0
 
     for item in profiller:
@@ -580,10 +614,14 @@ def yeni_coinleri_getir(
         if not chain or not adres:
             continue
 
-        anahtar = f"{chain}:{adres.lower()}"
-        if anahtar in gorulen:
+        anahtar = _token_anahtari(chain, adres)
+        if anahtar in gorulen_tur:
             continue
-        gorulen.add(anahtar)
+        gorulen_tur.add(anahtar)
+
+        # Daha önce bildirilen token (süre dolmadıysa) API'lere yormadan doğrudan atlanır
+        if anahtar in aktif_gorulenler:
+            continue
 
         taranan += 1
         if taranan > max_tarama:
@@ -634,14 +672,27 @@ def yeni_coinleri_getir(
 
 
 if __name__ == "__main__":
-    coinler = yeni_coinleri_getir(max_rapor=MAX_RAPOR_ADEDI, max_tarama=MAX_TARAMA_ADEDI)
+    simdi = time.time()
+    gorulenler = gorulen_tokenleri_yukle()
+    coinler = yeni_coinleri_getir(
+        max_rapor=MAX_RAPOR_ADEDI,
+        max_tarama=MAX_TARAMA_ADEDI,
+        gorulenler=gorulenler,
+    )
+
     if coinler:
         for c in coinler:
             telegram_gonder(raporu_bicimlendir(c))
+            anahtar = _token_anahtari(str(c.get("chain") or ""), str(c.get("adres") or ""))
+            if anahtar != ":":
+                gorulenler[anahtar] = simdi
             time.sleep(0.5)
-        print(f"{len(coinler)} adet tam dogrulanmis ve yuksek puanli coin raporu gonderildi.")
+
+        gorulen_tokenleri_kaydet(gorulenler)
+        print(f"{len(coinler)} adet yeni, tam dogrulanmis ve yuksek puanli coin raporu gonderildi.")
     else:
+        gorulen_tokenleri_kaydet(gorulenler)
         print(
-            f"Su an tam dogrulanmis, Likidite >= ${MIN_LIKIDITE_USD:,.0f}, "
+            f"Su an daha once bildirilmemis, tam dogrulanmis, Likidite >= ${MIN_LIKIDITE_USD:,.0f}, "
             f"Skor >= {MIN_SKOR} ve Vergi = %0 kriterine uyan coin bulunamadi."
         )

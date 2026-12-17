@@ -827,12 +827,14 @@ def main() -> None:
 
     solsniffer_calls_used = 0
     alert_count = 0
+    evaluated_count = 0
 
     for aday in adaylar:
         key = aday["key"]
         if key in seen_tokens:
             continue
 
+        evaluated_count += 1
         res = evaluate_four_scores(aday, solsniffer_calls_used)
         solsniffer_calls_used = res["solsniffer_calls_used"]
         seen_tokens.add(key)
@@ -866,6 +868,14 @@ def main() -> None:
 
     save_seen_tokens(SEEN_TOKENS_FILE, seen_tokens)
     log(f"Tarama tamamlandi. Yeni Aday bildirimi: {alert_count}, Toplam gorulen: {len(seen_tokens)}")
+
+    if alert_count == 0:
+        ozet_msg = (
+            f"<b>TARAMA OZETI (YENI ADAY YOK)</b>\n"
+            f"On filtre aday: <b>{len(adaylar)}</b> | Yeni incelenen: <b>{evaluated_count}</b>\n"
+            f"Takip edilen sinyal: <b>{len(kayitlar)}</b> | Toplam gorulen: <b>{len(seen_tokens)}</b>"
+        )
+        send_telegram_alert(ozet_msg)
 
 
 if __name__ == "__main__":

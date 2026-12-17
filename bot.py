@@ -194,7 +194,6 @@ def fetch_dexscreener_candidates(limit_per_query: int = 12) -> list[dict[str, An
                     except Exception:
                         age_hours = None
 
-                # Ornek $1,000 islem icin yaklasik fiyat etki tahmini (havuz derinligine gore)
                 sample_trade_usd = 1000.0
                 est_price_impact_pct = (sample_trade_usd / (liq_usd + sample_trade_usd)) * 100.0
 
@@ -553,7 +552,6 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
     zero_tax_ok = True
     kritik_risk = False
 
-    # 1. Kalite Puani (0-100): Likidite derinligi, fiyat etkisi, yas ve sozlesme kalitesi
     kalite = 75
     if liq >= 100000:
         kalite += 15
@@ -571,7 +569,6 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
         kalite -= 15
         notlar.append("Havuz 1 saatten genc")
 
-    # 2. Momentum Puani (0-100): Alis/satis dengesi, hacim/likidite orani ve fiyat tepkisi
     momentum = 60
     total_tx_1h = buys_1h + sells_1h
     if total_tx_1h >= 30:
@@ -596,9 +593,8 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
         momentum -= 20
         notlar.append(f"1s sert geri cekilme (%{chg_1h:.1f})")
 
-    # 3. Risk Puani (0-100, yuksek = daha guvenli) ve 4. Veri Guveni (0-100)
     risk = 100
-    veri_guveni = 55  # DexScreener temel veri baslangici
+    veri_guveni = 55
     kaynak_basarili = 1
 
     gecko = fetch_geckoterminal_pool(zincir, aday.get("pair_address", ""))
@@ -703,7 +699,6 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
     veri_guveni = max(0, min(100, veri_guveni))
     risk = max(0, min(100, risk))
 
-    # Veri guveni dusukse genel guvenilirligi asagi cek
     data_factor = 0.65 + (0.35 * (veri_guveni / 100.0))
     raw_genel = ((kalite * 0.30) + (momentum * 0.25) + (risk * 0.45)) * data_factor
     genel_skor = int(round(max(0.0, min(100.0, raw_genel))))
@@ -733,7 +728,6 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
 
 
 def update_signal_performance(adaylar: list[dict[str, Any]], perf_path: str) -> list[dict[str, Any]]:
-    """Kayitli sinyallerin 1s / 6s / 24s fiyat performansini gunceller."""
     kayitlar = load_json_file(perf_path, [])
     if not isinstance(kayitlar, list):
         kayitlar = []
@@ -771,7 +765,12 @@ def update_signal_performance(adaylar: list[dict[str, Any]], perf_path: str) -> 
     return kayitlar
 
 
-def record_new_signal(kayitlar: list[dict[str, Any]], aday: dict[str, Any], eval_res: dict[str, Any], perf_path: str) -> None:
+def record_new_signal(
+    kayitlar: list[dict[str, Any]],
+    aday: dict[str, Any],
+    eval_res: dict[str, Any],
+    perf_path: str,
+) -> None:
     kayitlar.append(
         {
             "key": aday["key"],

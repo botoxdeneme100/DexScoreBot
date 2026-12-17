@@ -870,10 +870,29 @@ def main() -> None:
     log(f"Tarama tamamlandi. Yeni Aday bildirimi: {alert_count}, Toplam gorulen: {len(seen_tokens)}")
 
     if alert_count == 0:
+        if kayitlar:
+            liste_satirlari = []
+            for rec in kayitlar[-10:]:
+                if not isinstance(rec, dict):
+                    continue
+                sembol = str(rec.get("sembol") or "TOKEN")
+                zincir = str(rec.get("zincir") or "").upper()
+                last_pct = rec.get("last_pct")
+                if last_pct is None:
+                    pct_str = "—"
+                else:
+                    pct_val = float(last_pct)
+                    pct_str = f"%{pct_val:+.2f}"
+                liste_satirlari.append(f"• <b>{sembol}</b> ({zincir}): <b>{pct_str}</b>")
+            takip_blogu = "\n\n<b>Takip Edilen Coinler:</b>\n" + "\n".join(liste_satirlari)
+        else:
+            takip_blogu = "\n\n<b>Takip Edilen Coinler:</b>\n• Kayit yok"
+
         ozet_msg = (
             f"<b>TARAMA OZETI (YENI ADAY YOK)</b>\n"
             f"On filtre aday: <b>{len(adaylar)}</b> | Yeni incelenen: <b>{evaluated_count}</b>\n"
             f"Takip edilen sinyal: <b>{len(kayitlar)}</b> | Toplam gorulen: <b>{len(seen_tokens)}</b>"
+            f"{takip_blogu}"
         )
         send_telegram_alert(ozet_msg)
 

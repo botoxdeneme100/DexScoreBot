@@ -17,11 +17,12 @@ GOPLUS_APP_SECRET = os.getenv("GOPLUS_APP_SECRET", "").strip()
 SOLSNIFFER_API_KEY = os.getenv("SOLSNIFFER_API_KEY", "").strip()
 CYBERSCOPE_API_KEY = os.getenv("CYBERSCOPE_API_KEY", "").strip()
 SEEN_TOKENS_FILE = os.getenv("SEEN_TOKENS_FILE", "gorulen_tokenler.json").strip()
+SIGNAL_PERF_FILE = os.getenv("SIGNAL_PERF_FILE", "sinyal_performans.json").strip()
 
 # Tarama ve puanlama sabitleri
 MIN_LIQUIDITY_USD = 10000.0
-MIN_ALERT_SCORE = 80
-CRITICAL_RISK_CEILING = 79
+MIN_CANDIDATE_SCORE = 80
+MIN_DATA_CONFIDENCE = 60
 MAX_CANDIDATES_PER_RUN = 35
 MAX_SOLSNIFFER_CALLS_PER_RUN = 5
 
@@ -30,41 +31,39 @@ DEXSCREENER_SEARCH_TERMS = [
     "base",
     "ethereum",
     "bsc",
-    "arbitrum",
 ]
 
 EVM_CHAIN_IDS = {
     "ethereum": "1",
     "bsc": "56",
     "base": "8453",
-    "arbitrum": "42161",
-    "polygon": "137",
-    "avalanche": "43114",
-    "optimism": "10",
+}
+
+GECKO_NETWORK_MAP = {
+    "solana": "solana",
+    "ethereum": "eth",
+    "base": "base",
+    "bsc": "bsc",
 }
 
 CYBERSCOPE_CHAIN_MAP = {
     "ethereum": "eth",
     "bsc": "bsc",
     "base": "base",
-    "arbitrum": "arbitrum",
-    "polygon": "matic",
-    "avalanche": "avalanche",
-    "optimism": "optimism",
 }
 
 GOPLUS_TOKEN_PATH_MAP = {
     "ethereum": "1",
     "bsc": "56",
     "base": "8453",
-    "arbitrum": "42161",
-    "polygon": "137",
-    "avalanche": "43114",
-    "optimism": "10",
     "solana": "solana",
 }
 
 _GOPLUS_TOKEN_CACHE: dict[str, Any] = {"token": "", "expires_at": 0.0}
+
+
+def utc_now_ts() -> int:
+    return int(time.time())
 
 
 def log(msg: str) -> None:
@@ -80,33 +79,70 @@ def build_isthiscoinascam_url(sembol: str, adres: str) -> str:
     return f"https://isthiscoinascam.com/?q={encoded}"
 
 
-def load_seen_tokens(path_str: str) -> set[str]:
+def load_json_file(path_str: str, default: Any) -> Any:
     path = Path(path_str)
     if not path.exists():
-        return set()
+        return default
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return {str(x) for x in raw}
-        if isinstance(raw, dict) and isinstance(raw.get("seen"), list):
-            return {str(x) for x in raw["seen"]}
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        log(f"Gorulen token dosyasi okunamadi ({path_str}): {exc}")
+        log(f"JSON dosyasi okunamadi ({path_str}): {exc}")
+        return default
+
+
+def save_json_file(path_str: str, data: Any) -> None:
+    path = Path(path_str)
+    try:
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        log(f"JSON dosyasi kaydedilemedi ({path_str}): {exc}")
+
+
+def load_seen_tokens(path_str: str) -> set[str]:
+    raw = load_json_file(path_str, [])
+    if isinstance(raw, list):
+        return {str(x) for x in raw}
+    if isinstance(raw, dict) and isinstance(raw.get("seen"), list):
+        return {str(x) for x in raw["seen"]}
     return set()
 
 
 def save_seen_tokens(path_str: str, seen: set[str]) -> None:
-    path = Path(path_str)
+    trimmed = sorted(seen)[-5000:]
+    save_json_file(path_str, trimmed)
+
+
+def fetch_geckoterminal_pool(zincir: str, pair_address: str, timeout: int = 8) -> dict[str, Any]:
+    """DexScreener verisini capraz dogrulamak icin GeckoTerminal havuz verisi ceker."""
+    network = GECKO_NETWORK_MAP.get(zincir.lower())
+    if not network or not pair_address:
+        return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
+
+    url = f"https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pair_address}"
+    headers = {"Accept": "application/json"}
     try:
-        trimmed = sorted(seen)[-5000:]
-        path.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
-    except Exception as exc:
-        log(f"Gorulen token dosyasi kaydedilemedi ({path_str}): {exc}")
+        resp = requests.get(url, headers=headers, timeout=timeout)
+        if resp.status_code != 200:
+            return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
+
+        attrs = ((resp.json() or {}).get("data") or {}).get("attributes") or {}
+        liq = attrs.get("reserve_in_usd")
+        vol = ((attrs.get("volume_usd") or {}).get("h24"))
+        price = attrs.get("base_token_price_usd")
+        return {
+            "ok": True,
+            "liq_usd": float(liq) if liq is not None else None,
+            "vol_24h": float(vol) if vol is not None else None,
+            "price_usd": float(price) if price is not None else None,
+        }
+    except Exception:
+        return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
 
 
-def fetch_dexscreener_candidates(limit_per_query: int = 15) -> list[dict[str, Any]]:
+def fetch_dexscreener_candidates(limit_per_query: int = 12) -> list[dict[str, Any]]:
     adaylar: list[dict[str, Any]] = []
     seen_pairs: set[str] = set()
+    now_ts = utc_now_ts()
 
     for term in DEXSCREENER_SEARCH_TERMS:
         url = "https://api.dexscreener.com/latest/dex/search"
@@ -116,8 +152,7 @@ def fetch_dexscreener_candidates(limit_per_query: int = 15) -> list[dict[str, An
                 log(f"DexScreener arama hatasi ({term}): HTTP {resp.status_code}")
                 continue
 
-            payload = resp.json() if resp.text else {}
-            pairs = payload.get("pairs") or []
+            pairs = (resp.json() or {}).get("pairs") or []
             if not isinstance(pairs, list):
                 continue
 
@@ -126,24 +161,42 @@ def fetch_dexscreener_candidates(limit_per_query: int = 15) -> list[dict[str, An
                 if not isinstance(pair, dict):
                     continue
                 chain_id = str(pair.get("chainId") or "").lower().strip()
+                if chain_id != "solana" and chain_id not in EVM_CHAIN_IDS:
+                    continue
+
                 base_token = pair.get("baseToken") or {}
                 address = str(base_token.get("address") or "").strip()
                 pair_address = str(pair.get("pairAddress") or "").strip()
-
-                if not chain_id or not address:
-                    continue
-
-                if chain_id != "solana" and chain_id not in EVM_CHAIN_IDS:
+                if not address:
                     continue
 
                 unique_key = f"{chain_id}:{address.lower()}"
                 if unique_key in seen_pairs:
                     continue
 
-                liquidity_obj = pair.get("liquidity") or {}
-                liquidity_usd = float(liquidity_obj.get("usd") or 0.0)
-                if liquidity_usd < MIN_LIQUIDITY_USD:
+                liq_usd = float((pair.get("liquidity") or {}).get("usd") or 0.0)
+                if liq_usd < MIN_LIQUIDITY_USD:
                     continue
+
+                txns_h1 = ((pair.get("txns") or {}).get("h1") or {})
+                buys_h1 = int(txns_h1.get("buys") or 0)
+                sells_h1 = int(txns_h1.get("sells") or 0)
+                vol_h24 = float((pair.get("volume") or {}).get("h24") or 0.0)
+                vol_h1 = float((pair.get("volume") or {}).get("h1") or 0.0)
+                price_change_h1 = float((pair.get("priceChange") or {}).get("h1") or 0.0)
+                price_usd = float(pair.get("priceUsd") or 0.0)
+
+                created_at_ms = pair.get("pairCreatedAt")
+                age_hours = None
+                if created_at_ms:
+                    try:
+                        age_hours = max(0.0, (now_ts - (float(created_at_ms) / 1000.0)) / 3600.0)
+                    except Exception:
+                        age_hours = None
+
+                # Ornek $1,000 islem icin yaklasik fiyat etki tahmini (havuz derinligine gore)
+                sample_trade_usd = 1000.0
+                est_price_impact_pct = (sample_trade_usd / (liq_usd + sample_trade_usd)) * 100.0
 
                 seen_pairs.add(unique_key)
                 adaylar.append(
@@ -154,9 +207,15 @@ def fetch_dexscreener_candidates(limit_per_query: int = 15) -> list[dict[str, An
                         "pair_address": pair_address,
                         "sembol": str(base_token.get("symbol") or "TOKEN").strip(),
                         "ad": str(base_token.get("name") or "").strip(),
-                        "likidite_usd": liquidity_usd,
-                        "fiyat_usd": pair.get("priceUsd"),
-                        "hacim_24s": float((pair.get("volume") or {}).get("h24") or 0.0),
+                        "likidite_usd": liq_usd,
+                        "fiyat_usd": price_usd,
+                        "hacim_24s": vol_h24,
+                        "hacim_1s": vol_h1,
+                        "fiyat_degisim_1s": price_change_h1,
+                        "alis_1s": buys_h1,
+                        "satis_1s": sells_h1,
+                        "yas_saat": age_hours,
+                        "tahmini_fiyat_etkisi_pct": est_price_impact_pct,
                         "url": str(pair.get("url") or "").strip(),
                     }
                 )
@@ -171,75 +230,62 @@ def fetch_dexscreener_candidates(limit_per_query: int = 15) -> list[dict[str, An
 
 
 def honeypot_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
-    """EVM tokenleri icin Honeypot.is simülasyon kontrolu."""
     sonuc: dict[str, Any] = {
         "ok": False,
-        "is_honeypot": False,
         "zero_tax": True,
-        "ceza": 0,
+        "risk_ceza": 0,
         "kritik_risk": False,
-        "uyarilar": [],
+        "notlar": [],
     }
-
     chain_id = EVM_CHAIN_IDS.get(zincir.lower())
     if not chain_id:
         return sonuc
 
-    url = "https://api.honeypot.is/v2/IsHoneypot"
-    params = {"address": adres, "chainID": chain_id}
-
     try:
-        resp = requests.get(url, params=params, timeout=timeout)
+        resp = requests.get(
+            "https://api.honeypot.is/v2/IsHoneypot",
+            params={"address": adres, "chainID": chain_id},
+            timeout=timeout,
+        )
         if resp.status_code != 200:
-            sonuc["uyarilar"].append(f"Honeypot HTTP {resp.status_code}")
+            sonuc["notlar"].append(f"Honeypot HTTP {resp.status_code}")
             return sonuc
 
         data = resp.json() if resp.text else {}
         sim_success = bool(data.get("simulationSuccess", False))
-        hp_result = data.get("honeypotResult") or {}
-        is_hp = bool(hp_result.get("isHoneypot", False))
-
+        hp_res = data.get("honeypotResult") or {}
+        is_hp = bool(hp_res.get("isHoneypot", False))
         buy_tax = float((data.get("simulationResult") or {}).get("buyTax") or 0.0)
         sell_tax = float((data.get("simulationResult") or {}).get("sellTax") or 0.0)
 
         sonuc["ok"] = True
-        sonuc["is_honeypot"] = is_hp
-
         if not sim_success:
             sonuc["kritik_risk"] = True
-            sonuc["ceza"] += 30
-            sonuc["uyarilar"].append("Honeypot simülasyonu basarisiz")
-
+            sonuc["risk_ceza"] += 35
+            sonuc["notlar"].append("Honeypot simulasyonu basarisiz")
         if is_hp:
             sonuc["kritik_risk"] = True
-            sonuc["ceza"] += 50
-            reason = hp_result.get("honeypotReason") or "Honeypot tespit edildi"
-            sonuc["uyarilar"].append(f"Honeypot: {reason}")
-
+            sonuc["risk_ceza"] += 60
+            sonuc["notlar"].append("Honeypot tespit edildi")
         if buy_tax > 0 or sell_tax > 0:
             sonuc["zero_tax"] = False
-            sonuc["ceza"] += 40
-            sonuc["uyarilar"].append(f"Vergi sifir degil (Alis: {buy_tax}%, Satis: {sell_tax}%)")
-
+            sonuc["risk_ceza"] += 45
+            sonuc["notlar"].append(f"Vergi > 0 (Alis: {buy_tax}%, Satis: {sell_tax}%)")
         return sonuc
-
     except Exception as exc:
-        sonuc["uyarilar"].append(f"Honeypot hata: {exc}")
+        sonuc["notlar"].append(f"Honeypot hata: {exc}")
         return sonuc
 
 
 def _get_goplus_access_token(timeout: int = 10) -> str:
     if not GOPLUS_APP_KEY or not GOPLUS_APP_SECRET:
         return ""
-
     now = time.time()
     if _GOPLUS_TOKEN_CACHE["token"] and now < float(_GOPLUS_TOKEN_CACHE["expires_at"]) - 30:
         return str(_GOPLUS_TOKEN_CACHE["token"])
 
     ts = str(int(now))
-    sign_raw = f"{GOPLUS_APP_KEY}{ts}{GOPLUS_APP_SECRET}".encode("utf-8")
-    sign = hashlib.sha256(sign_raw).hexdigest()
-
+    sign = hashlib.sha256(f"{GOPLUS_APP_KEY}{ts}{GOPLUS_APP_SECRET}".encode("utf-8")).hexdigest()
     try:
         resp = requests.post(
             "https://api.gopluslabs.io/api/v1/token",
@@ -247,194 +293,171 @@ def _get_goplus_access_token(timeout: int = 10) -> str:
             timeout=timeout,
         )
         if resp.status_code == 200:
-            body = resp.json() if resp.text else {}
-            result = body.get("result") or {}
-            token = str(result.get("access_token") or "").strip()
-            expires_in = int(result.get("expires_in") or 3600)
+            res = (resp.json() or {}).get("result") or {}
+            token = str(res.get("access_token") or "").strip()
+            exp = int(res.get("expires_in") or 3600)
             if token:
                 _GOPLUS_TOKEN_CACHE["token"] = token
-                _GOPLUS_TOKEN_CACHE["expires_at"] = now + expires_in
+                _GOPLUS_TOKEN_CACHE["expires_at"] = now + exp
                 return token
     except Exception as exc:
         log(f"GoPlus token alma hatasi: {exc}")
-
     return ""
 
 
 def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
-    """EVM ve Solana tokenleri icin GoPlus güvenlik kontrolu."""
     sonuc: dict[str, Any] = {
         "ok": False,
         "zero_tax": True,
-        "ceza": 0,
+        "risk_ceza": 0,
+        "kalite_ceza": 0,
         "kritik_risk": False,
-        "uyarilar": [],
+        "notlar": [],
     }
-
     chain_path = GOPLUS_TOKEN_PATH_MAP.get(zincir.lower())
     if not chain_path:
         return sonuc
 
-    url = f"https://api.gopluslabs.io/api/v1/token_security/{chain_path}"
-    params = {"contract_addresses": adres}
     headers: dict[str, str] = {"Accept": "application/json"}
-
-    access_token = _get_goplus_access_token(timeout=timeout)
-    if access_token:
-        headers["Authorization"] = access_token
+    token = _get_goplus_access_token(timeout=timeout)
+    if token:
+        headers["Authorization"] = token
 
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+        resp = requests.get(
+            f"https://api.gopluslabs.io/api/v1/token_security/{chain_path}",
+            params={"contract_addresses": adres},
+            headers=headers,
+            timeout=timeout,
+        )
         if resp.status_code != 200:
-            sonuc["uyarilar"].append(f"GoPlus HTTP {resp.status_code}")
+            sonuc["notlar"].append(f"GoPlus HTTP {resp.status_code}")
             return sonuc
 
-        body = resp.json() if resp.text else {}
-        result_map = body.get("result") or {}
-        info = result_map.get(adres.lower()) or result_map.get(adres)
-
+        res_map = (resp.json() or {}).get("result") or {}
+        info = res_map.get(adres.lower()) or res_map.get(adres)
         if not isinstance(info, dict):
-            sonuc["uyarilar"].append("GoPlus token verisi bulunamadi")
+            sonuc["notlar"].append("GoPlus verisi bulunamadi")
             return sonuc
 
         sonuc["ok"] = True
-
         if str(info.get("is_honeypot", "0")) == "1":
             sonuc["kritik_risk"] = True
-            sonuc["ceza"] += 50
-            sonuc["uyarilar"].append("GoPlus honeypot isaretli")
-
+            sonuc["risk_ceza"] += 60
+            sonuc["notlar"].append("GoPlus honeypot")
         if str(info.get("cannot_sell_all", "0")) == "1":
             sonuc["kritik_risk"] = True
-            sonuc["ceza"] += 40
-            sonuc["uyarilar"].append("GoPlus tumunu satma engeli")
+            sonuc["risk_ceza"] += 45
+            sonuc["notlar"].append("GoPlus satis engeli")
 
-        buy_tax_raw = info.get("buy_tax")
-        sell_tax_raw = info.get("sell_tax")
-        if buy_tax_raw is not None or sell_tax_raw is not None:
-            b_tax = float(buy_tax_raw or 0.0)
-            s_tax = float(sell_tax_raw or 0.0)
+        if info.get("buy_tax") is not None or info.get("sell_tax") is not None:
+            b_tax = float(info.get("buy_tax") or 0.0)
+            s_tax = float(info.get("sell_tax") or 0.0)
             if b_tax > 0 or s_tax > 0:
                 sonuc["zero_tax"] = False
-                sonuc["ceza"] += 40
-                sonuc["uyarilar"].append(f"GoPlus vergi > 0 ({b_tax}/{s_tax})")
+                sonuc["risk_ceza"] += 45
+                sonuc["notlar"].append(f"GoPlus vergi > 0 ({b_tax}/{s_tax})")
 
         if str(info.get("is_mintable", "0")) == "1":
-            sonuc["ceza"] += 15
-            sonuc["uyarilar"].append("GoPlus mint yetkisi aktif")
-
+            sonuc["kalite_ceza"] += 15
+            sonuc["risk_ceza"] += 15
+            sonuc["notlar"].append("Mint yetkisi aktif")
         if str(info.get("is_blacklisted", "0")) == "1":
-            sonuc["ceza"] += 10
-            sonuc["uyarilar"].append("GoPlus kara liste fonksiyonu var")
+            sonuc["risk_ceza"] += 20
+            sonuc["notlar"].append("Blacklist yetkisi var")
+        if str(info.get("is_proxy", "0")) == "1":
+            sonuc["kalite_ceza"] += 10
+            sonuc["risk_ceza"] += 10
+            sonuc["notlar"].append("Proxy kontrat")
 
-        mintable_sol = info.get("mintable")
-        if isinstance(mintable_sol, dict) and str(mintable_sol.get("status", "0")) == "1":
-            sonuc["ceza"] += 15
-            sonuc["uyarilar"].append("GoPlus Solana mint yetkisi acik")
+        mint_sol = info.get("mintable")
+        if isinstance(mint_sol, dict) and str(mint_sol.get("status", "0")) == "1":
+            sonuc["kalite_ceza"] += 20
+            sonuc["risk_ceza"] += 20
+            sonuc["notlar"].append("Solana mint yetkisi acik")
 
         freeze_sol = info.get("freezeable")
         if isinstance(freeze_sol, dict) and str(freeze_sol.get("status", "0")) == "1":
             sonuc["kritik_risk"] = True
-            sonuc["ceza"] += 25
-            sonuc["uyarilar"].append("GoPlus Solana freeze yetkisi acik")
+            sonuc["risk_ceza"] += 35
+            sonuc["notlar"].append("Solana freeze yetkisi acik")
 
         return sonuc
-
     except Exception as exc:
-        sonuc["uyarilar"].append(f"GoPlus hata: {exc}")
+        sonuc["notlar"].append(f"GoPlus hata: {exc}")
         return sonuc
 
 
 def rugcheck_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
-    """Solana tokenleri icin RugCheck.xyz raporu."""
     sonuc: dict[str, Any] = {
         "ok": False,
-        "ceza": 0,
+        "risk_ceza": 0,
         "kritik_risk": False,
-        "uyarilar": [],
+        "notlar": [],
     }
-
     if zincir.lower() != "solana":
         return sonuc
 
-    url = f"https://api.rugcheck.xyz/v1/tokens/{adres}/report"
     try:
-        resp = requests.get(url, timeout=timeout)
+        resp = requests.get(f"https://api.rugcheck.xyz/v1/tokens/{adres}/report", timeout=timeout)
         if resp.status_code != 200:
-            sonuc["uyarilar"].append(f"RugCheck HTTP {resp.status_code}")
+            sonuc["notlar"].append(f"RugCheck HTTP {resp.status_code}")
             return sonuc
 
         data = resp.json() if resp.text else {}
         sonuc["ok"] = True
+        norm_raw = data.get("score_normalised")
+        if norm_raw is not None:
+            norm_val = float(norm_raw)
+            if norm_val >= 70:
+                sonuc["kritik_risk"] = True
+                sonuc["risk_ceza"] += 35
+                sonuc["notlar"].append(f"RugCheck yuksek risk ({norm_val})")
+            elif norm_val >= 40:
+                sonuc["risk_ceza"] += 15
+                sonuc["notlar"].append(f"RugCheck orta risk ({norm_val})")
 
-        score_norm = data.get("score_normalised")
-        if score_norm is not None:
-            try:
-                norm_val = float(score_norm)
-                if norm_val >= 70:
-                    sonuc["kritik_risk"] = True
-                    sonuc["ceza"] += 30
-                    sonuc["uyarilar"].append(f"RugCheck yuksek risk skoru ({norm_val})")
-                elif norm_val >= 40:
-                    sonuc["ceza"] += 12
-                    sonuc["uyarilar"].append(f"RugCheck orta risk skoru ({norm_val})")
-            except ValueError:
-                pass
-
-        risks = data.get("risks") or []
-        if isinstance(risks, list):
-            for r in risks:
-                if not isinstance(r, dict):
-                    continue
-                level = str(r.get("level") or "").lower()
-                name = str(r.get("name") or "Risk").strip()
-                if level in {"danger", "high", "critical"}:
-                    sonuc["kritik_risk"] = True
-                    sonuc["ceza"] += 20
-                    sonuc["uyarilar"].append(f"RugCheck kritik: {name}")
-                elif level in {"warn", "warning", "medium"}:
-                    sonuc["ceza"] += 8
-                    sonuc["uyarilar"].append(f"RugCheck uyari: {name}")
-
+        for r in data.get("risks") or []:
+            if not isinstance(r, dict):
+                continue
+            lvl = str(r.get("level") or "").lower()
+            name = str(r.get("name") or "Risk").strip()
+            if lvl in {"danger", "high", "critical"}:
+                sonuc["kritik_risk"] = True
+                sonuc["risk_ceza"] += 20
+                sonuc["notlar"].append(f"RugCheck kritik: {name}")
+            elif lvl in {"warn", "warning", "medium"}:
+                sonuc["risk_ceza"] += 8
+                sonuc["notlar"].append(f"RugCheck uyari: {name}")
         return sonuc
-
     except Exception as exc:
-        sonuc["uyarilar"].append(f"RugCheck hata: {exc}")
+        sonuc["notlar"].append(f"RugCheck hata: {exc}")
         return sonuc
 
 
 def solsniffer_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
-    """Solana tokenleri icin SOLSNIFFER_API_KEY ile ek kontrol."""
     sonuc: dict[str, Any] = {
         "ok": False,
-        "score": None,
-        "ceza": 0,
+        "risk_ceza": 0,
         "kritik_risk": False,
-        "uyarilar": [],
+        "notlar": [],
     }
-
-    if zincir.lower() != "solana":
+    if zincir.lower() != "solana" or not SOLSNIFFER_API_KEY:
         return sonuc
-
-    if not SOLSNIFFER_API_KEY:
-        sonuc["uyarilar"].append("SolSniffer API anahtari tanimli degil")
-        return sonuc
-
-    url = f"https://solsniffer.com/api/v2/token/{adres}"
-    headers = {
-        "X-API-KEY": SOLSNIFFER_API_KEY,
-        "Accept": "application/json",
-    }
 
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout)
+        resp = requests.get(
+            f"https://solsniffer.com/api/v2/token/{adres}",
+            headers={"X-API-KEY": SOLSNIFFER_API_KEY, "Accept": "application/json"},
+            timeout=timeout,
+        )
         if resp.status_code != 200:
-            sonuc["uyarilar"].append(f"SolSniffer HTTP {resp.status_code}")
+            sonuc["notlar"].append(f"SolSniffer HTTP {resp.status_code}")
             return sonuc
 
         data = resp.json() if resp.text else {}
         nested = data.get("data") if isinstance(data.get("data"), dict) else {}
-        ham_puan = (
+        ham = (
             data.get("snifScore")
             or data.get("snif_score")
             or data.get("score")
@@ -442,170 +465,338 @@ def solsniffer_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, 
             or nested.get("snif_score")
             or nested.get("score")
         )
-
-        if ham_puan is None:
-            sonuc["uyarilar"].append("SolSniffer puan alani okunamadi")
+        if ham is None:
+            sonuc["notlar"].append("SolSniffer skoru okunamadi")
             return sonuc
 
-        puan = float(ham_puan)
+        puan = float(ham)
         sonuc["ok"] = True
-        sonuc["score"] = puan
-
         if puan < 50:
             sonuc["kritik_risk"] = True
-            sonuc["ceza"] += 25
-            sonuc["uyarilar"].append(f"SolSniffer dusuk skor ({puan})")
+            sonuc["risk_ceza"] += 25
+            sonuc["notlar"].append(f"SolSniffer dusuk skor ({puan})")
         elif puan < 70:
-            sonuc["ceza"] += 12
-            sonuc["uyarilar"].append(f"SolSniffer orta skor ({puan})")
+            sonuc["risk_ceza"] += 12
+            sonuc["notlar"].append(f"SolSniffer orta skor ({puan})")
         elif puan < 80:
-            sonuc["ceza"] += 5
-            sonuc["uyarilar"].append(f"SolSniffer sinir skor ({puan})")
-
+            sonuc["risk_ceza"] += 5
         return sonuc
-
     except Exception as exc:
-        sonuc["uyarilar"].append(f"SolSniffer hata: {exc}")
+        sonuc["notlar"].append(f"SolSniffer hata: {exc}")
         return sonuc
 
 
 def cyberscope_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
-    """EVM tokenleri icin CYBERSCOPE_API_KEY ile güvenlik skoru kontrolu."""
     sonuc: dict[str, Any] = {
         "ok": False,
-        "score": None,
-        "ceza": 0,
+        "risk_ceza": 0,
         "kritik_risk": False,
-        "uyarilar": [],
+        "notlar": [],
     }
-
-    if not CYBERSCOPE_API_KEY:
-        sonuc["uyarilar"].append("Cyberscope API anahtari tanimli degil")
+    cs_net = CYBERSCOPE_CHAIN_MAP.get(zincir.lower())
+    if not cs_net or not CYBERSCOPE_API_KEY:
         return sonuc
-
-    cs_network = CYBERSCOPE_CHAIN_MAP.get(zincir.lower())
-    if not cs_network:
-        return sonuc
-
-    url = "https://app.cyberscope.io/api/score"
-    params = {"address": adres, "network": cs_network}
-    headers = {
-        "x-api-key": CYBERSCOPE_API_KEY,
-        "Accept": "application/json",
-    }
 
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+        resp = requests.get(
+            "https://app.cyberscope.io/api/score",
+            params={"address": adres, "network": cs_net},
+            headers={"x-api-key": CYBERSCOPE_API_KEY, "Accept": "application/json"},
+            timeout=timeout,
+        )
         if resp.status_code != 200:
-            sonuc["uyarilar"].append(f"Cyberscope HTTP {resp.status_code}")
+            sonuc["notlar"].append(f"Cyberscope HTTP {resp.status_code}")
             return sonuc
 
         data = resp.json() if resp.text else {}
         nested = data.get("data") if isinstance(data.get("data"), dict) else {}
-        ham_puan = (
+        ham = (
             data.get("score")
             or data.get("security_score")
             or nested.get("score")
             or nested.get("security_score")
         )
-
-        if ham_puan is None:
-            sonuc["uyarilar"].append("Cyberscope puan alani okunamadi")
+        if ham is None:
+            sonuc["notlar"].append("Cyberscope skoru okunamadi")
             return sonuc
 
-        puan = float(ham_puan)
+        puan = float(ham)
         sonuc["ok"] = True
-        sonuc["score"] = puan
-
         if puan < 50:
             sonuc["kritik_risk"] = True
-            sonuc["ceza"] += 25
-            sonuc["uyarilar"].append(f"Cyberscope dusuk skor ({puan})")
+            sonuc["risk_ceza"] += 25
+            sonuc["notlar"].append(f"Cyberscope dusuk skor ({puan})")
         elif puan < 70:
-            sonuc["ceza"] += 12
-            sonuc["uyarilar"].append(f"Cyberscope orta-dusuk skor ({puan})")
+            sonuc["risk_ceza"] += 12
+            sonuc["notlar"].append(f"Cyberscope orta-dusuk skor ({puan})")
         elif puan < 80:
-            sonuc["ceza"] += 5
-            sonuc["uyarilar"].append(f"Cyberscope sinir skor ({puan})")
-
+            sonuc["risk_ceza"] += 5
         return sonuc
-
     except Exception as exc:
-        sonuc["uyarilar"].append(f"Cyberscope hata: {exc}")
+        sonuc["notlar"].append(f"Cyberscope hata: {exc}")
         return sonuc
 
 
-def evaluate_candidate(
-    aday: dict[str, Any],
-    solsniffer_calls_used: int,
-) -> tuple[int, bool, bool, list[str], int]:
-    """
-    Aday tokeni degerlendirir.
-    Dönüş: (final_puan, zero_tax_ok, kritik_risk, uyarilar, updated_solsniffer_calls)
-    """
+def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> dict[str, Any]:
     zincir = aday["zincir"]
     adres = aday["adres"]
-    puan = 100
-    ceza = 0
+    liq = float(aday["likidite_usd"])
+    vol_24h = float(aday["hacim_24s"])
+    vol_1h = float(aday["hacim_1s"])
+    buys_1h = int(aday["alis_1s"])
+    sells_1h = int(aday["satis_1s"])
+    chg_1h = float(aday["fiyat_degisim_1s"])
+    age_h = aday["yas_saat"]
+    impact_pct = float(aday["tahmini_fiyat_etkisi_pct"])
+
+    notlar: list[str] = []
     zero_tax_ok = True
     kritik_risk = False
-    uyarilar: list[str] = []
 
-    if aday["likidite_usd"] < MIN_LIQUIDITY_USD:
-        zero_tax_ok = False
-        uyarilar.append(f"Likidite yetersiz (${aday['likidite_usd']:,.0f})")
+    # 1. Kalite Puani (0-100): Likidite derinligi, fiyat etkisi, yas ve sozlesme kalitesi
+    kalite = 75
+    if liq >= 100000:
+        kalite += 15
+    elif liq >= 30000:
+        kalite += 8
+
+    if impact_pct > 5.0:
+        kalite -= 25
+        notlar.append(f"Yuksek fiyat etkisi (~%{impact_pct:.1f})")
+    elif impact_pct > 2.5:
+        kalite -= 12
+        notlar.append(f"Orta fiyat etkisi (~%{impact_pct:.1f})")
+
+    if age_h is not None and age_h < 1.0:
+        kalite -= 15
+        notlar.append("Havuz 1 saatten genc")
+
+    # 2. Momentum Puani (0-100): Alis/satis dengesi, hacim/likidite orani ve fiyat tepkisi
+    momentum = 60
+    total_tx_1h = buys_1h + sells_1h
+    if total_tx_1h >= 30:
+        buy_ratio = buys_1h / max(1, total_tx_1h)
+        if 0.45 <= buy_ratio <= 0.75:
+            momentum += 15
+        elif buy_ratio < 0.35:
+            momentum -= 20
+            notlar.append("Satis baskisi agirlikli (1s)")
+        elif buy_ratio > 0.92 and total_tx_1h > 100:
+            momentum -= 10
+            notlar.append("Asiri tek yonlu islem yogunlugu")
+
+    vol_liq_ratio = vol_24h / max(1.0, liq)
+    if vol_liq_ratio > 12.0 and abs(chg_1h) < 3.0:
+        momentum -= 20
+        notlar.append("Yuksek hacim ama durgun fiyat (yapay hacim riski)")
+    elif 0.5 <= vol_liq_ratio <= 8.0 and chg_1h > 0:
+        momentum += 15
+
+    if vol_1h > 0 and chg_1h < -15.0:
+        momentum -= 20
+        notlar.append(f"1s sert geri cekilme (%{chg_1h:.1f})")
+
+    # 3. Risk Puani (0-100, yuksek = daha guvenli) ve 4. Veri Guveni (0-100)
+    risk = 100
+    veri_guveni = 55  # DexScreener temel veri baslangici
+    kaynak_basarili = 1
+
+    gecko = fetch_geckoterminal_pool(zincir, aday.get("pair_address", ""))
+    if gecko["ok"]:
+        kaynak_basarili += 1
+        veri_guveni += 15
+        if gecko["liq_usd"] and liq > 0:
+            diff_pct = abs(gecko["liq_usd"] - liq) / max(gecko["liq_usd"], liq) * 100.0
+            if diff_pct > 35.0:
+                veri_guveni -= 20
+                notlar.append(f"DexScreener-GeckoTerminal likidite farki (%{diff_pct:.0f})")
+    else:
+        veri_guveni -= 10
+        notlar.append("GeckoTerminal capraz verisi alinamadi")
+
+    if age_h is None:
+        veri_guveni -= 10
+        notlar.append("Havuz yasi bilgisi eksik")
 
     if zincir in EVM_CHAIN_IDS:
         hp = honeypot_sorgula(zincir, adres)
-        uyarilar.extend(hp["uyarilar"])
-        ceza += hp["ceza"]
-        if not hp["zero_tax"]:
-            zero_tax_ok = False
-        if hp["kritik_risk"]:
-            kritik_risk = True
+        notlar.extend(hp["notlar"])
+        if hp["ok"]:
+            kaynak_basarili += 1
+            veri_guveni += 15
+            if not hp["zero_tax"]:
+                zero_tax_ok = False
+            if hp["kritik_risk"]:
+                kritik_risk = True
+            risk -= hp["risk_ceza"]
+        else:
+            veri_guveni -= 15
+            risk -= 15
 
         gp = goplus_sorgula(zincir, adres)
-        uyarilar.extend(gp["uyarilar"])
-        ceza += gp["ceza"]
-        if not gp["zero_tax"]:
-            zero_tax_ok = False
-        if gp["kritik_risk"]:
-            kritik_risk = True
+        notlar.extend(gp["notlar"])
+        if gp["ok"]:
+            kaynak_basarili += 1
+            veri_guveni += 15
+            kalite -= gp["kalite_ceza"]
+            if not gp["zero_tax"]:
+                zero_tax_ok = False
+            if gp["kritik_risk"]:
+                kritik_risk = True
+            risk -= gp["risk_ceza"]
+        else:
+            veri_guveni -= 15
+            risk -= 15
 
         cs = cyberscope_sorgula(zincir, adres)
-        uyarilar.extend(cs["uyarilar"])
-        ceza += cs["ceza"]
-        if cs["kritik_risk"]:
-            kritik_risk = True
+        notlar.extend(cs["notlar"])
+        if cs["ok"]:
+            kaynak_basarili += 1
+            veri_guveni += 10
+            if cs["kritik_risk"]:
+                kritik_risk = True
+            risk -= cs["risk_ceza"]
+        else:
+            veri_guveni -= 5
 
     elif zincir == "solana":
         gp = goplus_sorgula(zincir, adres)
-        uyarilar.extend(gp["uyarilar"])
-        ceza += gp["ceza"]
-        if not gp["zero_tax"]:
-            zero_tax_ok = False
-        if gp["kritik_risk"]:
-            kritik_risk = True
+        notlar.extend(gp["notlar"])
+        if gp["ok"]:
+            kaynak_basarili += 1
+            veri_guveni += 15
+            kalite -= gp["kalite_ceza"]
+            if not gp["zero_tax"]:
+                zero_tax_ok = False
+            if gp["kritik_risk"]:
+                kritik_risk = True
+            risk -= gp["risk_ceza"]
+        else:
+            veri_guveni -= 15
+            risk -= 15
 
         rc = rugcheck_sorgula(zincir, adres)
-        uyarilar.extend(rc["uyarilar"])
-        ceza += rc["ceza"]
-        if rc["kritik_risk"]:
-            kritik_risk = True
+        notlar.extend(rc["notlar"])
+        if rc["ok"]:
+            kaynak_basarili += 1
+            veri_guveni += 15
+            if rc["kritik_risk"]:
+                kritik_risk = True
+            risk -= rc["risk_ceza"]
+        else:
+            veri_guveni -= 15
+            risk -= 15
 
         if SOLSNIFFER_API_KEY and solsniffer_calls_used < MAX_SOLSNIFFER_CALLS_PER_RUN:
             solsniffer_calls_used += 1
             ss = solsniffer_sorgula(zincir, adres)
-            uyarilar.extend(ss["uyarilar"])
-            ceza += ss["ceza"]
-            if ss["kritik_risk"]:
-                kritik_risk = True
+            notlar.extend(ss["notlar"])
+            if ss["ok"]:
+                kaynak_basarili += 1
+                veri_guveni += 10
+                if ss["kritik_risk"]:
+                    kritik_risk = True
+                risk -= ss["risk_ceza"]
 
-    final_puan = max(0, puan - ceza)
-    if kritik_risk and final_puan > CRITICAL_RISK_CEILING:
-        final_puan = CRITICAL_RISK_CEILING
+    kalite = max(0, min(100, kalite))
+    momentum = max(0, min(100, momentum))
+    veri_guveni = max(0, min(100, veri_guveni))
+    risk = max(0, min(100, risk))
 
-    return final_puan, zero_tax_ok, kritik_risk, uyarilar, solsniffer_calls_used
+    # Veri guveni dusukse genel guvenilirligi asagi cek
+    data_factor = 0.65 + (0.35 * (veri_guveni / 100.0))
+    raw_genel = ((kalite * 0.30) + (momentum * 0.25) + (risk * 0.45)) * data_factor
+    genel_skor = int(round(max(0.0, min(100.0, raw_genel))))
+
+    if kritik_risk or not zero_tax_ok or risk < 45:
+        sinif = "Uzak dur"
+        if genel_skor > 79:
+            genel_skor = 79
+    elif genel_skor >= MIN_CANDIDATE_SCORE and veri_guveni >= MIN_DATA_CONFIDENCE:
+        sinif = "Aday"
+    else:
+        sinif = "İzle"
+
+    return {
+        "kalite": kalite,
+        "momentum": momentum,
+        "risk": risk,
+        "veri_guveni": veri_guveni,
+        "genel_skor": genel_skor,
+        "sinif": sinif,
+        "zero_tax_ok": zero_tax_ok,
+        "kritik_risk": kritik_risk,
+        "kaynak_sayisi": kaynak_basarili,
+        "notlar": notlar,
+        "solsniffer_calls_used": solsniffer_calls_used,
+    }
+
+
+def update_signal_performance(adaylar: list[dict[str, Any]], perf_path: str) -> list[dict[str, Any]]:
+    """Kayitli sinyallerin 1s / 6s / 24s fiyat performansini gunceller."""
+    kayitlar = load_json_file(perf_path, [])
+    if not isinstance(kayitlar, list):
+        kayitlar = []
+
+    price_map: dict[str, float] = {}
+    for a in adaylar:
+        p = float(a.get("fiyat_usd") or 0.0)
+        if p > 0:
+            price_map[a["key"]] = p
+
+    now_ts = utc_now_ts()
+    for rec in kayitlar:
+        if not isinstance(rec, dict):
+            continue
+        key = rec.get("key")
+        entry_price = float(rec.get("entry_price") or 0.0)
+        entry_ts = int(rec.get("entry_ts") or now_ts)
+        cur_price = price_map.get(key)
+        if cur_price and entry_price > 0:
+            pct = ((cur_price - entry_price) / entry_price) * 100.0
+            rec["high_pct"] = max(float(rec.get("high_pct", 0.0)), pct)
+            rec["low_pct"] = min(float(rec.get("low_pct", 0.0)), pct)
+            rec["last_price"] = cur_price
+            rec["last_pct"] = round(pct, 2)
+
+            elapsed_h = (now_ts - entry_ts) / 3600.0
+            if elapsed_h >= 1.0 and rec.get("pct_1h") is None:
+                rec["pct_1h"] = round(pct, 2)
+            if elapsed_h >= 6.0 and rec.get("pct_6h") is None:
+                rec["pct_6h"] = round(pct, 2)
+            if elapsed_h >= 24.0 and rec.get("pct_24h") is None:
+                rec["pct_24h"] = round(pct, 2)
+
+    save_json_file(perf_path, kayitlar[-1000:])
+    return kayitlar
+
+
+def record_new_signal(kayitlar: list[dict[str, Any]], aday: dict[str, Any], eval_res: dict[str, Any], perf_path: str) -> None:
+    kayitlar.append(
+        {
+            "key": aday["key"],
+            "zincir": aday["zincir"],
+            "sembol": aday["sembol"],
+            "adres": aday["adres"],
+            "entry_ts": utc_now_ts(),
+            "entry_price": float(aday.get("fiyat_usd") or 0.0),
+            "last_price": float(aday.get("fiyat_usd") or 0.0),
+            "last_pct": 0.0,
+            "high_pct": 0.0,
+            "low_pct": 0.0,
+            "pct_1h": None,
+            "pct_6h": None,
+            "pct_24h": None,
+            "skorlar": {
+                "kalite": eval_res["kalite"],
+                "momentum": eval_res["momentum"],
+                "risk": eval_res["risk"],
+                "veri_guveni": eval_res["veri_guveni"],
+                "genel": eval_res["genel_skor"],
+            },
+        }
+    )
+    save_json_file(perf_path, kayitlar[-1000:])
 
 
 def send_telegram_alert(text: str) -> None:
@@ -629,10 +820,11 @@ def send_telegram_alert(text: str) -> None:
 
 
 def main() -> None:
-    log("Dex_Score_Bot taramasi basladi.")
+    log("Dex_Score_Bot (4-Puan + Performans Takibi) basladi.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
-    log(f"On filtreyi gecen aday sayisi: {len(adaylar)}")
+    kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
+    log(f"On filtreyi gecen aday sayisi: {len(adaylar)} | Takip edilen sinyal: {len(kayitlar)}")
 
     solsniffer_calls_used = 0
     alert_count = 0
@@ -642,36 +834,39 @@ def main() -> None:
         if key in seen_tokens:
             continue
 
-        puan, zero_tax_ok, kritik_risk, uyarilar, solsniffer_calls_used = evaluate_candidate(
-            aday, solsniffer_calls_used
-        )
+        res = evaluate_four_scores(aday, solsniffer_calls_used)
+        solsniffer_calls_used = res["solsniffer_calls_used"]
         seen_tokens.add(key)
 
         log(
-            f"{aday['zincir'].upper()} | {aday['sembol']} ({aday['adres'][:8]}...) | "
-            f"Liq: ${aday['likidite_usd']:,.0f} | ZeroTax: {zero_tax_ok} | "
-            f"Kritik: {kritik_risk} | Skor: {puan}"
+            f"{aday['zincir'].upper()} | {aday['sembol']} | Sinif: {res['sinif']} | "
+            f"Genel: {res['genel_skor']} (K:{res['kalite']} M:{res['momentum']} "
+            f"R:{res['risk']} VG:{res['veri_guveni']}) | Liq: ${aday['likidite_usd']:,.0f}"
         )
 
-        if zero_tax_ok and not kritik_risk and puan >= MIN_ALERT_SCORE:
+        if res["sinif"] == "Aday":
             alert_count += 1
-            uyari_metni = "\n".join(f"• {u}" for u in uyarilar[:6]) if uyarilar else "• Kritik bulgu yok"
+            record_new_signal(kayitlar, aday, res, SIGNAL_PERF_FILE)
+
+            gerekce = "\n".join(f"• {n}" for n in res["notlar"][:6]) if res["notlar"] else "• Kritik bulgu yok"
             dex_link = f'<a href="{aday["url"]}">DexScreener</a>' if aday.get("url") else ""
-            scam_check_url = build_isthiscoinascam_url(aday["sembol"], aday["adres"])
-            scam_link = f'<a href="{scam_check_url}">IsThisCoinAScam</a>'
+            scam_url = build_isthiscoinascam_url(aday["sembol"], aday["adres"])
+            scam_link = f'<a href="{scam_url}">IsThisCoinAScam</a>'
             link_satiri = f"\n{dex_link} | {scam_link}" if dex_link else f"\n{scam_link}"
 
             msg = (
-                f"<b>DEX Skor Sinyali ({puan}/100)</b>\n"
+                f"<b>SINIF: ADAY ({res['genel_skor']}/100)</b>\n"
                 f"Zincir: <b>{aday['zincir'].upper()}</b> | Token: <b>{aday['sembol']}</b>\n"
-                f"Likidite: <b>${aday['likidite_usd']:,.0f}</b> | Vergi: <b>0%</b>\n"
+                f"Likidite: <b>${aday['likidite_usd']:,.0f}</b> | Kaynak: <b>{res['kaynak_sayisi']}</b>\n"
+                f"Kalite: <b>{res['kalite']}</b> · Momentum: <b>{res['momentum']}</b> · "
+                f"Risk: <b>{res['risk']}</b> · Veri Guveni: <b>{res['veri_guveni']}</b>\n"
                 f"Kontrat: <code>{aday['adres']}</code>{link_satiri}\n\n"
-                f"<b>Notlar:</b>\n{uyari_metni}"
+                f"<b>Analiz Gerekcesi:</b>\n{gerekce}"
             )
             send_telegram_alert(msg)
 
     save_seen_tokens(SEEN_TOKENS_FILE, seen_tokens)
-    log(f"Tarama tamamlandi. Yeni bildirim sayisi: {alert_count}, Toplam gorulen: {len(seen_tokens)}")
+    log(f"Tarama tamamlandi. Yeni Aday bildirimi: {alert_count}, Toplam gorulen: {len(seen_tokens)}")
 
 
 if __name__ == "__main__":

@@ -1364,7 +1364,7 @@ def send_telegram_alert(text: str) -> None:
 
 
 def main() -> None:
-    log("Dex_Score_Bot (Tavan/Veto + 2 Satırlı Sade Telegram) başladı.")
+    log("Dex_Score_Bot (Tavan/Veto + Renkli Satır Satır Telegram) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1402,7 +1402,6 @@ def main() -> None:
             alert_count += 1
             record_new_signal(kayitlar, aday, res, SIGNAL_PERF_FILE)
 
-        # Go+ detayından Holder ve LP Holder sayılarını çekip satır içi ekle
         holder_sayisi_str = ""
         lp_holder_str = ""
         for d in (res.get("goplus_detay_tr") or []):
@@ -1411,22 +1410,38 @@ def main() -> None:
             elif d.startswith("LP Holder Sayısı:"):
                 lp_holder_str = d.split(":", 1)[1].strip()
 
-        holder_ek = ""
-        if holder_sayisi_str or lp_holder_str:
-            parcalar = []
-            if holder_sayisi_str:
-                parcalar.append(f"Holder <b>{holder_sayisi_str}</b>")
-            if lp_holder_str:
-                parcalar.append(f"LP <b>{lp_holder_str}</b>")
-            holder_ek = " | " + " · ".join(parcalar)
+        holder_parcalari: list[str] = []
+        if holder_sayisi_str:
+            holder_parcalari.append(f"Holder <b>{holder_sayisi_str}</b>")
+        if lp_holder_str:
+            holder_parcalari.append(f"LP <b>{lp_holder_str}</b>")
+        holder_satiri = (
+            f"\n  👥 " + " · ".join(holder_parcalari)
+            if holder_parcalari
+            else ""
+        )
+
+        sinif_ikon = {
+            "Aday": "🟢",
+            "İzle": "🟡",
+            "Uzak dur": "🔴",
+        }.get(res["sinif"], "⚪")
+
+        zincir_ikon = {
+            "solana": "🟣",
+            "base": "🔵",
+            "ethereum": "⚪",
+            "bsc": "🟨",
+        }.get(aday["zincir"].lower(), "🔹")
+
+        skor_ikon = "🔥" if res["genel_skor"] >= 80 else ("⚡" if res["genel_skor"] >= 50 else "❄️")
 
         coin_blogu = (
-            f"• <b>{aday['sembol']}</b> ({aday['zincir'].upper()}) — <b>{res['sinif']}</b> | "
-            f"Genel: <b>{res['genel_skor']}/100</b> | Liq: <b>${aday['likidite_usd']:,.0f}</b> | "
-            f"Kaynak: <b>{res['kaynak_sayisi']}</b>\n"
-            f"  Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b> | "
-            f"İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>"
-            f"{holder_ek}"
+            f"{sinif_ikon} <b>{aday['sembol']}</b> ({zincir_ikon} {aday['zincir'].upper()}) — <b>{res['sinif']}</b>\n"
+            f"  {skor_ikon} Genel: <b>{res['genel_skor']}/100</b> | 💧 Liq: <b>${aday['likidite_usd']:,.0f}</b> | 🔍 Kaynak: <b>{res['kaynak_sayisi']}</b>\n"
+            f"  📊 Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b>\n"
+            f"  🔁 İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>"
+            f"{holder_satiri}"
         )
         incelenen_raporlar.append(coin_blogu)
 
@@ -1439,9 +1454,9 @@ def main() -> None:
         taranan_blogu = "\n\n<b>Taranan Tüm Coinler:</b>\n• Yeni coin bulunamadı"
 
     baslik = (
-        f"<b>TARAMA RAPORU (YENİ ADAY: {alert_count})</b>"
+        f"🟢 <b>TARAMA RAPORU (YENİ ADAY: {alert_count})</b>"
         if alert_count > 0
-        else "<b>TARAMA ÖZETİ (YENİ ADAY YOK)</b>"
+        else "🟡 <b>TARAMA ÖZETİ (YENİ ADAY YOK)</b>"
     )
 
     rapor_msg = (

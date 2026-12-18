@@ -26,6 +26,7 @@ MIN_DATA_CONFIDENCE = 60
 MAX_CANDIDATES_PER_RUN = 35
 MAX_SOLSNIFFER_CALLS_PER_RUN = 5
 MAX_TELEGRAM_MSG_LEN = 3800
+TELEGRAM_CHUNK_DELAY_SEC = 1.2
 
 DEXSCREENER_SEARCH_TERMS = [
     "solana",
@@ -60,6 +61,11 @@ GOPLUS_TOKEN_PATH_MAP = {
     "bsc": "56",
     "base": "8453",
     "solana": "solana",
+}
+
+ZERO_ADDRESSES = {
+    "0x0000000000000000000000000000000000000000",
+    "0x000000000000000000000000000000000000dead",
 }
 
 _GOPLUS_TOKEN_CACHE: dict[str, Any] = {"token": "", "expires_at": 0.0}
@@ -473,7 +479,7 @@ def honeypot_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, An
         if buy_tax > 0 or sell_tax > 0:
             sonuc["zero_tax"] = False
             sonuc["risk_ceza"] += 45
-            sonuc["notlar"].append(f"Vergi > 0 (Alis: {buy_tax}%, Satis: {sell_tax}%)")
+            sonuc["notlar"].append(f"Vergi > 0 (Alis: %{buy_tax:.1f}, Satis: %{sell_tax:.1f})")
         return sonuc
     except Exception as exc:
         sonuc["notlar"].append(f"Eksik Denetim: Honeypot hata ({exc})")
@@ -508,6 +514,18 @@ def _get_goplus_access_token(timeout: int = 10) -> str:
     return ""
 
 
+def _normalize_tax_pct(raw_val: Any) -> float | None:
+    if raw_val is None or str(raw_val).strip() == "":
+        return None
+    try:
+        val = float(raw_val)
+    except Exception:
+        return None
+    if 0.0 <= val <= 1.0:
+        return val * 100.0
+    return val
+
+
 def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
     sonuc: dict[str, Any] = {
         "ok": False,
@@ -516,6 +534,7 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
         "kalite_ceza": 0,
         "kritik_risk": False,
         "notlar": [],
+        "detay_tr": [],
     }
     chain_path = GOPLUS_TOKEN_PATH_MAP.get(zincir.lower())
     if not chain_path:
@@ -544,6 +563,26 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
             return sonuc
 
         sonuc["ok"] = True
+        detay_tr: list[str] = []
+
+        def _bayrak_tr(alan: str, etiket: str) -> str:
+            val = str(info.get(alan, "")).strip()
+            if val == "":
+                return f"{etiket}: Bilinmiyor"
+            return f"{etiket}: {'Evet' if val == '1' else 'Hayir'}"
+
+        b_tax = _normalize_tax_pct(info.get("buy_tax"))
+        s_tax = _normalize_tax_pct(info.get("sell_tax"))
+        detay_tr.append(f"Alis Vergisi: {f'%{b_tax:.1f}' if b_tax is not None else 'Bilinmiyor'}")
+        detay_tr.append(f"Satis Vergisi: {f'%{s_tax:.1f}' if s_tax is not None else 'Bilinmiyor'}")
+
+        if (b_tax is not None and b_tax > 0) or (s_tax is not None and s_tax > 0):
+            sonuc["zero_tax"] = False
+            sonuc["risk_ceza"] += 45
+            sonuc["notlar"].append(
+                f"GoPlus vergi > 0 (Alis: %{b_tax or 0.0:.1f}, Satis: %{s_tax or 0.0:.1f})"
+            )
+
         if str(info.get("is_honeypot", "0")) == "1":
             sonuc["kritik_risk"] = True
             sonuc["risk_ceza"] += 60
@@ -553,13 +592,15 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
             sonuc["risk_ceza"] += 45
             sonuc["notlar"].append("GoPlus satis engeli")
 
-        if info.get("buy_tax") is not None or info.get("sell_tax") is not None:
-            b_tax = float(info.get("buy_tax") or 0.0)
-            s_tax = float(info.get("sell_tax") or 0.0)
-            if b_tax > 0 or s_tax > 0:
-                sonuc["zero_tax"] = False
-                sonuc["risk_ceza"] += 45
-                sonuc["notlar"].append(f"GoPlus vergi > 0 ({b_tax}/{s_tax})")
+        detay_tr.append(_bayrak_tr("is_honeypot", "Honeypot"))
+        detay_tr.append(_bayrak_tr("cannot_sell_all", "Tumunu Satamama"))
+        detay_tr.append(_bayrak_tr("is_open_source", "Acik Kaynak"))
+        detay_tr.append(_bayrak_tr("is_proxy", "Proxy Kontrat"))
+        detay_tr.append(_bayrak_tr("is_mintable", "Mint Yetkisi"))
+        detay_tr.append(_bayrak_tr("transfer_pausable", "Transfer Durdurma"))
+        detay_tr.append(_bayrak_tr("trading_cooldown", "Islem Bekleme Suresi"))
+        detay_tr.append(_bayrak_tr("is_blacklisted", "Kara Liste"))
+        detay_tr.append(_bayrak_tr("is_whitelisted", "Beyaz Liste"))
 
         if str(info.get("is_mintable", "0")) == "1":
             sonuc["kalite_ceza"] += 15
@@ -567,24 +608,47 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
             sonuc["notlar"].append("Mint yetkisi aktif")
         if str(info.get("is_blacklisted", "0")) == "1":
             sonuc["risk_ceza"] += 20
-            sonuc["notlar"].append("Blacklist yetkisi var")
+            sonuc["notlar"].append("Kara liste yetkisi var")
         if str(info.get("is_proxy", "0")) == "1":
             sonuc["kalite_ceza"] += 10
             sonuc["risk_ceza"] += 10
             sonuc["notlar"].append("Proxy kontrat")
+
+        owner = str(info.get("owner_address") or "").strip()
+        if owner:
+            devredildi = owner.lower() in ZERO_ADDRESSES
+            detay_tr.append(f"Sahiplik Devredildi mi: {'Evet' if devredildi else 'Hayir'} ({owner[:8]}...)")
+        else:
+            detay_tr.append("Sahiplik Devredildi mi: Bilinmiyor")
+
+        holder_count = info.get("holder_count")
+        if holder_count is not None and str(holder_count).strip() != "":
+            detay_tr.append(f"Holder Sayisi: {holder_count}")
+
+        lp_holders = info.get("lp_holder_count")
+        if lp_holders is not None and str(lp_holders).strip() != "":
+            detay_tr.append(f"LP Holder Sayisi: {lp_holders}")
+            try:
+                if int(lp_holders) <= 3:
+                    sonuc["notlar"].append(f"Dusuk LP holder sayisi ({lp_holders})")
+            except Exception:
+                pass
 
         mint_sol = info.get("mintable")
         if isinstance(mint_sol, dict) and str(mint_sol.get("status", "0")) == "1":
             sonuc["kalite_ceza"] += 20
             sonuc["risk_ceza"] += 20
             sonuc["notlar"].append("Solana mint yetkisi acik")
+            detay_tr.append("Solana Mint Yetkisi: Acik")
 
         freeze_sol = info.get("freezeable")
         if isinstance(freeze_sol, dict) and str(freeze_sol.get("status", "0")) == "1":
             sonuc["kritik_risk"] = True
             sonuc["risk_ceza"] += 35
             sonuc["notlar"].append("Solana freeze yetkisi acik")
+            detay_tr.append("Solana Freeze Yetkisi: Acik")
 
+        sonuc["detay_tr"] = detay_tr
         return sonuc
     except Exception as exc:
         sonuc["notlar"].append(f"Eksik Denetim: GoPlus hata ({exc})")
@@ -759,6 +823,7 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
     impact_pct = float(aday["tahmini_fiyat_etkisi_pct"])
 
     notlar: list[str] = []
+    goplus_detay_tr: list[str] = []
     zero_tax_ok = True
     kritik_risk = False
     eksik_denetim_var = False
@@ -844,6 +909,7 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
 
         gp = goplus_sorgula(zincir, adres)
         notlar.extend(gp["notlar"])
+        goplus_detay_tr = gp.get("detay_tr") or []
         if gp["ok"]:
             kaynak_basarili += 1
             veri_guveni += 15
@@ -873,6 +939,7 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
     elif zincir == "solana":
         gp = goplus_sorgula(zincir, adres)
         notlar.extend(gp["notlar"])
+        goplus_detay_tr = gp.get("detay_tr") or []
         if gp["ok"]:
             kaynak_basarili += 1
             veri_guveni += 15
@@ -942,6 +1009,7 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
         "kritik_risk": kritik_risk,
         "kaynak_sayisi": kaynak_basarili,
         "notlar": notlar,
+        "goplus_detay_tr": goplus_detay_tr,
         "solsniffer_calls_used": solsniffer_calls_used,
     }
 
@@ -1055,12 +1123,14 @@ def send_telegram_alert(text: str) -> None:
     if aktif:
         parcalar.append(aktif)
 
-    for parca in parcalar:
+    for idx, parca in enumerate(parcalar):
         _post_telegram_single(parca)
+        if idx < len(parcalar) - 1:
+            time.sleep(TELEGRAM_CHUNK_DELAY_SEC)
 
 
 def main() -> None:
-    log("Dex_Score_Bot (4-Puan + Performans Takibi) basladi.")
+    log("Dex_Score_Bot (4-Puan + Tam Turkce GoPlus + Performans Takibi) basladi.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1098,7 +1168,12 @@ def main() -> None:
         )
         scam_url = build_isthiscoinascam_url(aday["sembol"], aday["adres"])
         dex_link = f'<a href="{aday["url"]}">DexScreener</a> | ' if aday.get("url") else ""
-        link_satiri = f"\n  {dex_link}<a href=\"{scam_url}\">IsThisCoinAScam</a>"
+        link_satiri = f'\n  {dex_link}<a href="{scam_url}">IsThisCoinAScam</a>'
+
+        goplus_blogu = ""
+        if res["goplus_detay_tr"]:
+            maddeler = "\n".join(f"    • {d}" for d in res["goplus_detay_tr"])
+            goplus_blogu = f"\n  Go+ Detay:\n{maddeler}"
 
         coin_blogu = (
             f"• <b>{aday['sembol']}</b> ({aday['zincir'].upper()}) — <b>{res['sinif']}</b> | "
@@ -1107,7 +1182,7 @@ def main() -> None:
             f"  Kriterler: Kalite <b>{res['kalite']}</b> · Momentum <b>{res['momentum']}</b> · "
             f"Risk <b>{res['risk']}</b> · Veri Guveni <b>{res['veri_guveni']}</b>\n"
             f"  Kontrat: <code>{aday['adres']}</code>{link_satiri}\n"
-            f"{gerekce_satirlari}"
+            f"{gerekce_satirlari}{goplus_blogu}"
         )
         incelenen_raporlar.append(coin_blogu)
 

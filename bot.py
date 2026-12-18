@@ -625,7 +625,6 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
             sonuc["veri_guveni_ceza"] += 15
             sonuc["notlar"].append("Proxy kontrat (yüksek risk ve kalite cezası)")
 
-            # Proxy kontratta vergi veya honeypot alanlari Bilinmiyor ise ek ceza
             eksik_kritik = (b_tax is None) or (s_tax is None) or (hp_raw == "")
             if eksik_kritik:
                 sonuc["kalite_ceza"] += 10
@@ -1218,7 +1217,7 @@ def send_telegram_alert(text: str) -> None:
 
 
 def main() -> None:
-    log("Dex_Score_Bot (4-Puan + Tam Türkçe GoPlus) başladı.")
+    log("Dex_Score_Bot (4-Puan + Tam Türkçe GoPlus + Hacim/İşlem) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1239,10 +1238,17 @@ def main() -> None:
         solsniffer_calls_used = res["solsniffer_calls_used"]
         seen_tokens.add(key)
 
+        alis_1s = int(aday["alis_1s"])
+        satis_1s = int(aday["satis_1s"])
+        toplam_tx_1s = alis_1s + satis_1s
+        alis_oran_str = f" (%{alis_1s / toplam_tx_1s * 100:.0f})" if toplam_tx_1s > 0 else ""
+
         log(
             f"{aday['zincir'].upper()} | {aday['sembol']} | Sınıf: {res['sinif']} | "
             f"Genel: {res['genel_skor']} (K:{res['kalite']} M:{res['momentum']} "
-            f"R:{res['risk']} VG:{res['veri_guveni']}) | Liq: ${aday['likidite_usd']:,.0f}"
+            f"R:{res['risk']} VG:{res['veri_guveni']}) | Liq: ${aday['likidite_usd']:,.0f} | "
+            f"Vol 1s/24s: ${aday['hacim_1s']:,.0f}/${aday['hacim_24s']:,.0f} | "
+            f"A/S 1s: {alis_1s}/{satis_1s}"
         )
 
         if res["sinif"] == "Aday":
@@ -1260,10 +1266,16 @@ def main() -> None:
             maddeler = "\n".join(f"    • {d}" for d in res["goplus_detay_tr"])
             goplus_blogu = f"\n  Go+ Detay:\n{maddeler}"
 
+        hacim_satiri = (
+            f"  Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b> | "
+            f"İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>\n"
+        )
+
         coin_blogu = (
             f"• <b>{aday['sembol']}</b> ({aday['zincir'].upper()}) — <b>{res['sinif']}</b> | "
             f"Genel: <b>{res['genel_skor']}/100</b> | Liq: <b>${aday['likidite_usd']:,.0f}</b> | "
             f"Kaynak: <b>{res['kaynak_sayisi']}</b>\n"
+            f"{hacim_satiri}"
             f"  Kriterler: Kalite <b>{res['kalite']}</b> · Momentum <b>{res['momentum']}</b> · "
             f"Risk <b>{res['risk']}</b> · Veri Güveni <b>{res['veri_guveni']}</b>\n"
             f"  Kontrat: <code>{aday['adres']}</code>\n"

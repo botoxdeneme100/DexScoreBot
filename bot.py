@@ -47,6 +47,8 @@ GECKO_NETWORK_MAP = {
     "bsc": "bsc",
 }
 
+GECKO_TO_CHAIN_MAP = {v: k for k, v in GECKO_NETWORK_MAP.items()}
+
 CYBERSCOPE_CHAIN_MAP = {
     "ethereum": "eth",
     "bsc": "bsc",
@@ -224,9 +226,101 @@ def fetch_dexscreener_new_tokens(now_ts: int, seen_pairs: set[str]) -> list[dict
         except Exception as exc:
             log(f"DexScreener tokens v1 istisna ({chain_id}): {exc}")
 
-    # En genc havuzlari one al (yas_saat None olanlar en sona)
     yeni_adaylar.sort(key=lambda x: (x["yas_saat"] is None, x["yas_saat"] if x["yas_saat"] is not None else 1e9))
     return yeni_adaylar
+
+
+def fetch_geckoterminal_new_pools(now_ts: int, seen_pairs: set[str], per_network: int = 6) -> list[dict[str, Any]]:
+    """GeckoTerminal new_pools uc noktasindan ag bazli yeni havuzlari ceker."""
+    yeni_havuzlar: list[dict[str, Any]] = []
+    headers = {"Accept": "application/json"}
+
+    for network, chain_id in GECKO_TO_CHAIN_MAP.items():
+        url = f"https://api.geckoterminal.com/api/v2/networks/{network}/new_pools"
+        try:
+            resp = requests.get(url, headers=headers, timeout=10)
+            if resp.status_code != 200:
+                log(f"GeckoTerminal new_pools hatasi ({network}): HTTP {resp.status_code}")
+                continue
+
+            pools = (resp.json() or {}).get("data") or []
+            if not isinstance(pools, list):
+                continue
+
+            eklenen = 0
+            for pool in pools:
+                if not isinstance(pool, dict):
+                    continue
+                attrs = pool.get("attributes") or {}
+                rels = pool.get("relationships") or {}
+                base_id = str(((rels.get("base_token") or {}).get("data") or {}).get("id") or "")
+                address = base_id.split("_", 1)[1].strip() if "_" in base_id else ""
+                if not address:
+                    continue
+
+                key = f"{chain_id}:{address.lower()}"
+                if key in seen_pairs:
+                    continue
+
+                liq_usd = float(attrs.get("reserve_in_usd") or 0.0)
+                if liq_usd < MIN_LIQUIDITY_USD:
+                    continue
+
+                pool_addr = str(attrs.get("address") or "").strip()
+                name_raw = str(attrs.get("name") or "TOKEN").strip()
+                sembol = name_raw.split("/")[0].strip() if "/" in name_raw else name_raw[:12]
+
+                vol_h24 = float(((attrs.get("volume_usd") or {}).get("h24")) or 0.0)
+                vol_h1 = float(((attrs.get("volume_usd") or {}).get("h1")) or 0.0)
+                price_change_h1 = float(((attrs.get("price_change_percentage") or {}).get("h1")) or 0.0)
+                price_usd = float(attrs.get("base_token_price_usd") or 0.0)
+
+                tx_h1 = ((attrs.get("transactions") or {}).get("h1") or {})
+                buys_h1 = int(tx_h1.get("buys") or 0)
+                sells_h1 = int(tx_h1.get("sells") or 0)
+
+                age_hours = None
+                created_at = attrs.get("pool_created_at")
+                if created_at:
+                    try:
+                        dt = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+                        age_hours = max(0.0, (now_ts - dt.timestamp()) / 3600.0)
+                    except Exception:
+                        age_hours = None
+
+                sample_trade_usd = 1000.0
+                est_price_impact_pct = (sample_trade_usd / (liq_usd + sample_trade_usd)) * 100.0
+
+                seen_pairs.add(key)
+                yeni_havuzlar.append(
+                    {
+                        "key": key,
+                        "zincir": chain_id,
+                        "adres": address,
+                        "pair_address": pool_addr,
+                        "sembol": sembol or "TOKEN",
+                        "ad": name_raw,
+                        "likidite_usd": liq_usd,
+                        "fiyat_usd": price_usd,
+                        "hacim_24s": vol_h24,
+                        "hacim_1s": vol_h1,
+                        "fiyat_degisim_1s": price_change_h1,
+                        "alis_1s": buys_h1,
+                        "satis_1s": sells_h1,
+                        "yas_saat": age_hours,
+                        "tahmini_fiyat_etkisi_pct": est_price_impact_pct,
+                        "url": f"https://www.geckoterminal.com/{network}/pools/{pool_addr}" if pool_addr else "",
+                        "kesif_kaynagi": "gecko_new_pools",
+                    }
+                )
+                eklenen += 1
+                if eklenen >= per_network:
+                    break
+        except Exception as exc:
+            log(f"GeckoTerminal new_pools istisna ({network}): {exc}")
+
+    yeni_havuzlar.sort(key=lambda x: (x["yas_saat"] is None, x["yas_saat"] if x["yas_saat"] is not None else 1e9))
+    return yeni_havuzlar
 
 
 def fetch_geckoterminal_pool(zincir: str, pair_address: str, timeout: int = 8) -> dict[str, Any]:
@@ -256,18 +350,25 @@ def fetch_geckoterminal_pool(zincir: str, pair_address: str, timeout: int = 8) -
         return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
 
 
-def fetch_dexscreener_candidates(limit_per_query: int = 12) -> list[dict[str, Any]]:
+def fetch_dexscreener_candidates(limit_per_query: int = 10) -> list[dict[str, Any]]:
     adaylar: list[dict[str, Any]] = []
     seen_pairs: set[str] = set()
     now_ts = utc_now_ts()
 
-    # 1) Yeni profil / boost akisi (New Pairs'e en yakin resmi besleme)
+    # 1) DexScreener yeni profil / boost akisi
     yeni_akis = fetch_dexscreener_new_tokens(now_ts, seen_pairs)
-    adaylar.extend(yeni_akis)
-    log(f"DexScreener yeni akis aday sayisi: {len(yeni_akis)}")
+    adaylar.extend(yeni_akis[:12])
+    log(f"DexScreener yeni akis aday sayisi: {len(yeni_akis)} (alinan: {min(len(yeni_akis), 12)})")
 
-    # 2) Arama terimleriyle tamamlayici havuzlar
+    # 2) GeckoTerminal yeni havuzlar (new_pools)
+    gecko_yeni = fetch_geckoterminal_new_pools(now_ts, seen_pairs, per_network=5)
+    adaylar.extend(gecko_yeni[:14])
+    log(f"GeckoTerminal new_pools aday sayisi: {len(gecko_yeni)} (alinan: {min(len(gecko_yeni), 14)})")
+
+    # 3) DexScreener arama terimleriyle tamamlayici havuzlar
     for term in DEXSCREENER_SEARCH_TERMS:
+        if len(adaylar) >= MAX_CANDIDATES_PER_RUN:
+            break
         url = "https://api.dexscreener.com/latest/dex/search"
         try:
             resp = requests.get(url, params={"q": term}, timeout=12)
@@ -290,7 +391,7 @@ def fetch_dexscreener_candidates(limit_per_query: int = 12) -> list[dict[str, An
                 seen_pairs.add(cand["key"])
                 adaylar.append(cand)
                 count_for_term += 1
-                if count_for_term >= limit_per_query:
+                if count_for_term >= limit_per_query or len(adaylar) >= MAX_CANDIDATES_PER_RUN:
                     break
 
         except Exception as exc:

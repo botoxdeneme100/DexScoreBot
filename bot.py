@@ -267,6 +267,9 @@ def fetch_geckoterminal_new_pools(now_ts: int, seen_pairs: set[str], per_network
                     continue
 
                 pool_addr = str(attrs.get("address") or "").strip()
+                if "_" in pool_addr and pool_addr.lower().startswith(f"{network}_"):
+                    pool_addr = pool_addr.split("_", 1)[1]
+
                 name_raw = str(attrs.get("name") or "TOKEN").strip()
                 sembol = name_raw.split("/")[0].strip() if "/" in name_raw else name_raw[:12]
 
@@ -323,31 +326,57 @@ def fetch_geckoterminal_new_pools(now_ts: int, seen_pairs: set[str], per_network
     return yeni_havuzlar
 
 
-def fetch_geckoterminal_pool(zincir: str, pair_address: str, timeout: int = 8) -> dict[str, Any]:
-    """DexScreener verisini capraz dogrulamak icin GeckoTerminal havuz verisi ceker."""
+def fetch_geckoterminal_pool(zincir: str, pair_address: str, adres: str = "", timeout: int = 8) -> dict[str, Any]:
+    """DexScreener verisini capraz dogrulamak icin GeckoTerminal havuz verisi ceker (token/pools fallback ile)."""
     network = GECKO_NETWORK_MAP.get(zincir.lower())
-    if not network or not pair_address:
+    if not network:
         return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
 
-    url = f"https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pair_address}"
     headers = {"Accept": "application/json"}
-    try:
-        resp = requests.get(url, headers=headers, timeout=timeout)
-        if resp.status_code != 200:
-            return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
+    pool_clean = (pair_address or "").strip()
+    if "_" in pool_clean and pool_clean.lower().startswith(f"{network}_"):
+        pool_clean = pool_clean.split("_", 1)[1]
 
-        attrs = ((resp.json() or {}).get("data") or {}).get("attributes") or {}
-        liq = attrs.get("reserve_in_usd")
-        vol = ((attrs.get("volume_usd") or {}).get("h24"))
-        price = attrs.get("base_token_price_usd")
-        return {
-            "ok": True,
-            "liq_usd": float(liq) if liq is not None else None,
-            "vol_24h": float(vol) if vol is not None else None,
-            "price_usd": float(price) if price is not None else None,
-        }
-    except Exception:
-        return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
+    if pool_clean:
+        url = f"https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pool_clean}"
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout)
+            if resp.status_code == 200:
+                attrs = ((resp.json() or {}).get("data") or {}).get("attributes") or {}
+                liq = attrs.get("reserve_in_usd")
+                vol = ((attrs.get("volume_usd") or {}).get("h24"))
+                price = attrs.get("base_token_price_usd")
+                return {
+                    "ok": True,
+                    "liq_usd": float(liq) if liq is not None else None,
+                    "vol_24h": float(vol) if vol is not None else None,
+                    "price_usd": float(price) if price is not None else None,
+                }
+        except Exception:
+            pass
+
+    token_clean = (adres or "").strip()
+    if token_clean:
+        url = f"https://api.geckoterminal.com/api/v2/networks/{network}/tokens/{token_clean}/pools"
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout)
+            if resp.status_code == 200:
+                pools = (resp.json() or {}).get("data") or []
+                if isinstance(pools, list) and pools:
+                    attrs = (pools[0] or {}).get("attributes") or {}
+                    liq = attrs.get("reserve_in_usd")
+                    vol = ((attrs.get("volume_usd") or {}).get("h24"))
+                    price = attrs.get("base_token_price_usd")
+                    return {
+                        "ok": True,
+                        "liq_usd": float(liq) if liq is not None else None,
+                        "vol_24h": float(vol) if vol is not None else None,
+                        "price_usd": float(price) if price is not None else None,
+                    }
+        except Exception:
+            pass
+
+    return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
 
 
 def fetch_dexscreener_candidates(limit_per_query: int = 10) -> list[dict[str, Any]]:
@@ -355,17 +384,14 @@ def fetch_dexscreener_candidates(limit_per_query: int = 10) -> list[dict[str, An
     seen_pairs: set[str] = set()
     now_ts = utc_now_ts()
 
-    # 1) DexScreener yeni profil / boost akisi
     yeni_akis = fetch_dexscreener_new_tokens(now_ts, seen_pairs)
     adaylar.extend(yeni_akis[:12])
     log(f"DexScreener yeni akis aday sayisi: {len(yeni_akis)} (alinan: {min(len(yeni_akis), 12)})")
 
-    # 2) GeckoTerminal yeni havuzlar (new_pools)
     gecko_yeni = fetch_geckoterminal_new_pools(now_ts, seen_pairs, per_network=5)
     adaylar.extend(gecko_yeni[:14])
     log(f"GeckoTerminal new_pools aday sayisi: {len(gecko_yeni)} (alinan: {min(len(gecko_yeni), 14)})")
 
-    # 3) DexScreener arama terimleriyle tamamlayici havuzlar
     for term in DEXSCREENER_SEARCH_TERMS:
         if len(adaylar) >= MAX_CANDIDATES_PER_RUN:
             break
@@ -421,7 +447,7 @@ def honeypot_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, An
         )
         if resp.status_code == 404:
             log(f"Honeypot 404 ({zincir}:{adres_temiz}) -> {resp.text[:180]}")
-            sonuc["notlar"].append("Eksik Denetim: Honeypot kaydi bulunamadi (404)")
+            sonuc["notlar"].append("Eksik Denetim: Honeypot kaydi bulunamadi (404 - GoPlus esas alindi)")
             return sonuc
         if resp.status_code != 200:
             log(f"Honeypot HTTP {resp.status_code} ({zincir}:{adres_temiz}) -> {resp.text[:180]}")
@@ -782,7 +808,7 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
     veri_guveni = 55
     kaynak_basarili = 1
 
-    gecko = fetch_geckoterminal_pool(zincir, aday.get("pair_address", ""))
+    gecko = fetch_geckoterminal_pool(zincir, aday.get("pair_address", ""), adres=adres)
     if gecko["ok"]:
         kaynak_basarili += 1
         veri_guveni += 15
@@ -814,8 +840,7 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
             risk -= hp["risk_ceza"]
         else:
             eksik_denetim_var = True
-            veri_guveni -= 10
-            risk -= 5
+            veri_guveni -= 5
 
         gp = goplus_sorgula(zincir, adres)
         notlar.extend(gp["notlar"])

@@ -1364,7 +1364,7 @@ def send_telegram_alert(text: str) -> None:
 
 
 def main() -> None:
-    log("Dex_Score_Bot (Tavan/Veto + Sade Telegram + Holder Bilgisi) başladı.")
+    log("Dex_Score_Bot (Tavan/Veto + Sade Telegram + Satır İçi Holder) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1414,19 +1414,28 @@ def main() -> None:
             else "  - Ek uyarı yok"
         )
 
-        # Go+ detayından yalnızca Holder / LP Holder bilgisi korunur
-        holder_satirlari = [
-            d for d in (res.get("goplus_detay_tr") or [])
-            if d.startswith(("Holder Sayısı:", "LP Holder Sayısı:"))
-        ]
-        holder_blogu = ""
-        if holder_satirlari:
-            maddeler = "\n".join(f"    • {d}" for d in holder_satirlari)
-            holder_blogu = f"\n  Holder Bilgisi:\n{maddeler}"
+        # Go+ detayından Holder ve LP Holder sayılarını çekip istatistik satırına ekle
+        holder_sayisi_str = ""
+        lp_holder_str = ""
+        for d in (res.get("goplus_detay_tr") or []):
+            if d.startswith("Holder Sayısı:"):
+                holder_sayisi_str = d.split(":", 1)[1].strip()
+            elif d.startswith("LP Holder Sayısı:"):
+                lp_holder_str = d.split(":", 1)[1].strip()
+
+        holder_ek = ""
+        if holder_sayisi_str or lp_holder_str:
+            parcalar = []
+            if holder_sayisi_str:
+                parcalar.append(f"Holder <b>{holder_sayisi_str}</b>")
+            if lp_holder_str:
+                parcalar.append(f"LP <b>{lp_holder_str}</b>")
+            holder_ek = " | " + " · ".join(parcalar)
 
         hacim_satiri = (
             f"  Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b> | "
-            f"İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>\n"
+            f"İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>"
+            f"{holder_ek}\n"
         )
 
         coin_blogu = (
@@ -1437,7 +1446,7 @@ def main() -> None:
             f"  Kriterler: Kalite <b>{res['kalite']}</b> · Momentum <b>{res['momentum']}</b> · "
             f"Risk <b>{res['risk']}</b> · Veri Güveni <b>{res['veri_guveni']}</b>\n"
             f"  Kontrat: <code>{aday['adres']}</code>\n"
-            f"{gerekce_satirlari}{holder_blogu}"
+            f"{gerekce_satirlari}"
         )
         incelenen_raporlar.append(coin_blogu)
 

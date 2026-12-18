@@ -1364,7 +1364,7 @@ def send_telegram_alert(text: str) -> None:
 
 
 def main() -> None:
-    log("Dex_Score_Bot (Tavan/Veto + Renkli Satır Satır + Kriterli Telegram) başladı.")
+    log("Dex_Score_Bot (Tavan/Veto + Renkli Satır Satır + Kriterli + Kontratlı Telegram) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1443,7 +1443,8 @@ def main() -> None:
             f"  🔁 İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>"
             f"{holder_satiri}\n"
             f"  📐 Kriterler: Kalite <b>{res['kalite']}</b> · Momentum <b>{res['momentum']}</b> · "
-            f"Risk <b>{res['risk']}</b> · Veri Güveni <b>{res['veri_guveni']}</b>"
+            f"Risk <b>{res['risk']}</b> · Veri Güveni <b>{res['veri_guveni']}</b>\n"
+            f"  🔑 Kontrat: <code>{aday['adres']}</code>"
         )
         incelenen_raporlar.append(coin_blogu)
 

@@ -1364,7 +1364,7 @@ def send_telegram_alert(text: str) -> None:
 
 
 def main() -> None:
-    log("Dex_Score_Bot (Tavan/Veto + Sade Telegram + Satır İçi Holder) başladı.")
+    log("Dex_Score_Bot (Tavan/Veto + 2 Satırlı Sade Telegram) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1402,19 +1402,7 @@ def main() -> None:
             alert_count += 1
             record_new_signal(kayitlar, aday, res, SIGNAL_PERF_FILE)
 
-        # Puanlamaya dahil edilen gürültü/eksik denetim satırları mesajda gizlenir
-        kritik_notlar = [
-            n for n in res["notlar"]
-            if not n.startswith("Eksik Denetim:")
-            and n != "Havuz 1 saatten genç"
-        ]
-        gerekce_satirlari = (
-            "\n".join(f"  - {n}" for n in kritik_notlar[:5])
-            if kritik_notlar
-            else "  - Ek uyarı yok"
-        )
-
-        # Go+ detayından Holder ve LP Holder sayılarını çekip istatistik satırına ekle
+        # Go+ detayından Holder ve LP Holder sayılarını çekip satır içi ekle
         holder_sayisi_str = ""
         lp_holder_str = ""
         for d in (res.get("goplus_detay_tr") or []):
@@ -1432,21 +1420,13 @@ def main() -> None:
                 parcalar.append(f"LP <b>{lp_holder_str}</b>")
             holder_ek = " | " + " · ".join(parcalar)
 
-        hacim_satiri = (
-            f"  Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b> | "
-            f"İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>"
-            f"{holder_ek}\n"
-        )
-
         coin_blogu = (
             f"• <b>{aday['sembol']}</b> ({aday['zincir'].upper()}) — <b>{res['sinif']}</b> | "
             f"Genel: <b>{res['genel_skor']}/100</b> | Liq: <b>${aday['likidite_usd']:,.0f}</b> | "
             f"Kaynak: <b>{res['kaynak_sayisi']}</b>\n"
-            f"{hacim_satiri}"
-            f"  Kriterler: Kalite <b>{res['kalite']}</b> · Momentum <b>{res['momentum']}</b> · "
-            f"Risk <b>{res['risk']}</b> · Veri Güveni <b>{res['veri_guveni']}</b>\n"
-            f"  Kontrat: <code>{aday['adres']}</code>\n"
-            f"{gerekce_satirlari}"
+            f"  Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b> | "
+            f"İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>"
+            f"{holder_ek}"
         )
         incelenen_raporlar.append(coin_blogu)
 

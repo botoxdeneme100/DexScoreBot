@@ -10,7 +10,7 @@ from typing import Any
 
 import requests
 
-# Ortam degiskenleri
+# Ortam değişkenleri
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GOPLUS_APP_KEY = os.getenv("GOPLUS_APP_KEY", "").strip()
@@ -21,7 +21,7 @@ ENABLE_ISTHISCOINASCAM_SCRAPE = os.getenv("ENABLE_ISTHISCOINASCAM_SCRAPE", "0").
 SEEN_TOKENS_FILE = os.getenv("SEEN_TOKENS_FILE", "gorulen_tokenler.json").strip()
 SIGNAL_PERF_FILE = os.getenv("SIGNAL_PERF_FILE", "sinyal_performans.json").strip()
 
-# Tarama ve puanlama sabitleri
+# Tarama ve puanlama sabitleri (tümü 0-100 ölçeğinde)
 MIN_LIQUIDITY_USD = 10000.0
 MIN_CANDIDATE_SCORE = 80
 MIN_DATA_CONFIDENCE = 60
@@ -71,6 +71,10 @@ ZERO_ADDRESSES = {
 }
 
 _GOPLUS_TOKEN_CACHE: dict[str, Any] = {"token": "", "expires_at": 0.0}
+
+
+def clamp_100(val: float) -> int:
+    return int(round(max(0.0, min(100.0, val))))
 
 
 def utc_now_ts() -> int:
@@ -189,7 +193,6 @@ def _pair_to_candidate(pair: dict[str, Any], now_ts: int, kaynak: str) -> dict[s
 
 
 def fetch_dexscreener_new_tokens(now_ts: int, seen_pairs: set[str]) -> list[dict[str, Any]]:
-    """DexScreener son profil ve boost akışından yeni/güncel token havuzlarını çeker."""
     endpoints = [
         ("profiles", "https://api.dexscreener.com/token-profiles/latest/v1"),
         ("boosts", "https://api.dexscreener.com/token-boosts/latest/v1"),
@@ -249,7 +252,6 @@ def fetch_dexscreener_new_tokens(now_ts: int, seen_pairs: set[str]) -> list[dict
 
 
 def fetch_geckoterminal_new_pools(now_ts: int, seen_pairs: set[str], per_network: int = 6) -> list[dict[str, Any]]:
-    """GeckoTerminal new_pools uç noktasından ağ bazlı yeni havuzları çeker."""
     yeni_havuzlar: list[dict[str, Any]] = []
     headers = {"Accept": "application/json"}
 
@@ -346,7 +348,6 @@ def fetch_geckoterminal_new_pools(now_ts: int, seen_pairs: set[str], per_network
 
 
 def fetch_geckoterminal_pool(zincir: str, pair_address: str, adres: str = "", timeout: int = 8) -> dict[str, Any]:
-    """DexScreener verisini çapraz doğrulamak için GeckoTerminal havuz verisi çeker (429 koruması ve fallback ile)."""
     network = GECKO_NETWORK_MAP.get(zincir.lower())
     if not network:
         return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
@@ -443,8 +444,9 @@ def honeypot_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, An
     sonuc: dict[str, Any] = {
         "ok": False,
         "zero_tax": True,
-        "risk_ceza": 0,
-        "veri_guveni_ceza": 0,
+        "risk_delta": 0.0,
+        "veri_delta": 0.0,
+        "risk_cap": 100.0,
         "kritik_risk": False,
         "notlar": [],
     }
@@ -461,13 +463,15 @@ def honeypot_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, An
         )
         if resp.status_code == 404:
             log(f"Honeypot 404 ({zincir}:{adres_temiz}) -> {resp.text[:180]}")
-            sonuc["notlar"].append("Eksik Denetim: Honeypot kaydı bulunamadı (404 - GoPlus esas alındı)")
-            sonuc["veri_guveni_ceza"] += 10
+            sonuc["notlar"].append("Eksik Denetim: Honeypot kaydı bulunamadı (404)")
+            sonuc["veri_delta"] -= 10.0
+            sonuc["risk_delta"] -= 5.0
             return sonuc
         if resp.status_code != 200:
             log(f"Honeypot HTTP {resp.status_code} ({zincir}:{adres_temiz}) -> {resp.text[:180]}")
             sonuc["notlar"].append(f"Eksik Denetim: Honeypot HTTP {resp.status_code}")
-            sonuc["veri_guveni_ceza"] += 15
+            sonuc["veri_delta"] -= 15.0
+            sonuc["risk_delta"] -= 8.0
             return sonuc
 
         data = resp.json() if resp.text else {}
@@ -478,24 +482,39 @@ def honeypot_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, An
         sell_tax = float((data.get("simulationResult") or {}).get("sellTax") or 0.0)
 
         sonuc["ok"] = True
+        sonuc["veri_delta"] += 15.0
+
         if not sim_success:
             sonuc["kritik_risk"] = True
-            sonuc["risk_ceza"] += 45
-            sonuc["veri_guveni_ceza"] += 25
-            sonuc["notlar"].append("Honeypot simülasyonu başarısız (risk ve veri güveni sert düşürüldü)")
+            sonuc["risk_delta"] -= 45.0
+            sonuc["veri_delta"] -= 25.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 25.0)
+            sonuc["notlar"].append("Honeypot simülasyonu başarısız (veto/tavan uygulandı)")
+        else:
+            sonuc["risk_delta"] += 3.0
+
         if is_hp:
             sonuc["kritik_risk"] = True
-            sonuc["risk_ceza"] += 60
-            sonuc["veri_guveni_ceza"] += 20
+            sonuc["risk_delta"] -= 65.0
+            sonuc["veri_delta"] -= 20.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 20.0)
             sonuc["notlar"].append("Honeypot tespit edildi")
+        else:
+            sonuc["risk_delta"] += 5.0
+
         if buy_tax > 0 or sell_tax > 0:
             sonuc["zero_tax"] = False
-            sonuc["risk_ceza"] += 45
+            sonuc["risk_delta"] -= 45.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 30.0)
             sonuc["notlar"].append(f"Vergi > 0 (Alış: %{buy_tax:.1f}, Satış: %{sell_tax:.1f})")
+        else:
+            sonuc["risk_delta"] += 3.0
+
         return sonuc
     except Exception as exc:
         sonuc["notlar"].append(f"Eksik Denetim: Honeypot hata ({exc})")
-        sonuc["veri_guveni_ceza"] += 15
+        sonuc["veri_delta"] -= 15.0
+        sonuc["risk_delta"] -= 8.0
         return sonuc
 
 
@@ -543,9 +562,10 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
     sonuc: dict[str, Any] = {
         "ok": False,
         "zero_tax": True,
-        "risk_ceza": 0,
-        "kalite_ceza": 0,
-        "veri_guveni_ceza": 0,
+        "risk_delta": 0.0,
+        "kalite_delta": 0.0,
+        "veri_delta": 0.0,
+        "risk_cap": 100.0,
         "kritik_risk": False,
         "notlar": [],
         "detay_tr": [],
@@ -568,15 +588,20 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
         )
         if resp.status_code != 200:
             sonuc["notlar"].append(f"Eksik Denetim: GoPlus HTTP {resp.status_code}")
+            sonuc["veri_delta"] -= 20.0
+            sonuc["risk_delta"] -= 15.0
             return sonuc
 
         res_map = (resp.json() or {}).get("result") or {}
         info = res_map.get(adres.lower()) or res_map.get(adres)
         if not isinstance(info, dict):
             sonuc["notlar"].append("Eksik Denetim: GoPlus verisi bulunamadı")
+            sonuc["veri_delta"] -= 20.0
+            sonuc["risk_delta"] -= 15.0
             return sonuc
 
         sonuc["ok"] = True
+        sonuc["veri_delta"] += 20.0
         detay_tr: list[str] = []
 
         def _bayrak_tr(alan: str, etiket: str) -> str:
@@ -588,25 +613,96 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
         b_tax = _normalize_tax_pct(info.get("buy_tax"))
         s_tax = _normalize_tax_pct(info.get("sell_tax"))
         hp_raw = str(info.get("is_honeypot", "")).strip()
+        cant_sell_raw = str(info.get("cannot_sell_all", "")).strip()
+        open_src_raw = str(info.get("is_open_source", "")).strip()
+        proxy_raw = str(info.get("is_proxy", "")).strip()
+        mint_raw = str(info.get("is_mintable", "")).strip()
+        pause_raw = str(info.get("transfer_pausable", "")).strip()
+        cooldown_raw = str(info.get("trading_cooldown", "")).strip()
+        blacklist_raw = str(info.get("is_blacklisted", "")).strip()
+        whitelist_raw = str(info.get("is_whitelisted", "")).strip()
 
         detay_tr.append(f"Alış Vergisi: {f'%{b_tax:.1f}' if b_tax is not None else 'Bilinmiyor'}")
         detay_tr.append(f"Satış Vergisi: {f'%{s_tax:.1f}' if s_tax is not None else 'Bilinmiyor'}")
 
         if (b_tax is not None and b_tax > 0) or (s_tax is not None and s_tax > 0):
             sonuc["zero_tax"] = False
-            sonuc["risk_ceza"] += 45
-            sonuc["notlar"].append(
-                f"GoPlus vergi > 0 (Alış: %{b_tax or 0.0:.1f}, Satış: %{s_tax or 0.0:.1f})"
-            )
+            sonuc["risk_delta"] -= 45.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 30.0)
+            sonuc["notlar"].append(f"GoPlus vergi > 0 (Alış: %{b_tax or 0.0:.1f}, Satış: %{s_tax or 0.0:.1f})")
+        elif b_tax == 0.0 and s_tax == 0.0:
+            sonuc["risk_delta"] += 3.0
+            sonuc["kalite_delta"] += 2.0
 
         if hp_raw == "1":
             sonuc["kritik_risk"] = True
-            sonuc["risk_ceza"] += 60
+            sonuc["risk_delta"] -= 65.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 20.0)
             sonuc["notlar"].append("GoPlus honeypot")
-        if str(info.get("cannot_sell_all", "0")) == "1":
+        elif hp_raw == "0":
+            sonuc["risk_delta"] += 5.0
+
+        if cant_sell_raw == "1":
             sonuc["kritik_risk"] = True
-            sonuc["risk_ceza"] += 45
+            sonuc["risk_delta"] -= 50.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 25.0)
             sonuc["notlar"].append("GoPlus satış engeli")
+        elif cant_sell_raw == "0":
+            sonuc["risk_delta"] += 4.0
+
+        if open_src_raw == "1":
+            sonuc["kalite_delta"] += 4.0
+            sonuc["risk_delta"] += 2.0
+        elif open_src_raw == "0":
+            sonuc["kalite_delta"] -= 15.0
+            sonuc["risk_delta"] -= 12.0
+            sonuc["veri_delta"] -= 8.0
+            sonuc["notlar"].append("Açık kaynak değil")
+
+        if proxy_raw == "1":
+            sonuc["kalite_delta"] -= 12.0
+            sonuc["risk_delta"] -= 25.0
+            sonuc["veri_delta"] -= 15.0
+            sonuc["notlar"].append("Proxy kontrat")
+            if b_tax is None or s_tax is None or hp_raw == "":
+                sonuc["kalite_delta"] -= 10.0
+                sonuc["veri_delta"] -= 25.0
+                sonuc["risk_cap"] = min(sonuc["risk_cap"], 55.0)
+                sonuc["notlar"].append("Eksik Denetim: Proxy kontratta vergi/honeypot bilinmiyor (tavan 55)")
+        elif proxy_raw == "0":
+            sonuc["kalite_delta"] += 3.0
+            sonuc["risk_delta"] += 3.0
+
+        if mint_raw == "1":
+            sonuc["kalite_delta"] -= 15.0
+            sonuc["risk_delta"] -= 15.0
+            sonuc["notlar"].append("Mint yetkisi aktif")
+        elif mint_raw == "0":
+            sonuc["kalite_delta"] += 3.0
+            sonuc["risk_delta"] += 3.0
+
+        if pause_raw == "1":
+            sonuc["risk_delta"] -= 25.0
+            sonuc["kalite_delta"] -= 6.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 45.0)
+            sonuc["notlar"].append("Transfer durdurma yetkisi aktif (tavan 45)")
+        elif pause_raw == "0":
+            sonuc["risk_delta"] += 3.0
+
+        if cooldown_raw == "1":
+            sonuc["risk_delta"] -= 6.0
+            sonuc["notlar"].append("İşlem bekleme süresi aktif")
+
+        if blacklist_raw == "1":
+            sonuc["risk_delta"] -= 20.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 50.0)
+            sonuc["notlar"].append("Kara liste yetkisi var (tavan 50)")
+        elif blacklist_raw == "0":
+            sonuc["risk_delta"] += 2.0
+
+        if whitelist_raw == "1":
+            sonuc["risk_delta"] -= 5.0
+            sonuc["notlar"].append("Beyaz liste kısıtlaması var")
 
         detay_tr.append(_bayrak_tr("is_honeypot", "Honeypot"))
         detay_tr.append(_bayrak_tr("cannot_sell_all", "Tümünü Satamama"))
@@ -618,75 +714,83 @@ def goplus_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]
         detay_tr.append(_bayrak_tr("is_blacklisted", "Kara Liste"))
         detay_tr.append(_bayrak_tr("is_whitelisted", "Beyaz Liste"))
 
-        is_proxy = str(info.get("is_proxy", "0")).strip() == "1"
-        if is_proxy:
-            sonuc["kalite_ceza"] += 10
-            sonuc["risk_ceza"] += 25
-            sonuc["veri_guveni_ceza"] += 15
-            sonuc["notlar"].append("Proxy kontrat (yüksek risk ve kalite cezası)")
-
-            eksik_kritik = (b_tax is None) or (s_tax is None) or (hp_raw == "")
-            if eksik_kritik:
-                sonuc["kalite_ceza"] += 10
-                sonuc["veri_guveni_ceza"] += 25
-                sonuc["notlar"].append("Eksik Denetim: Proxy kontratta vergi/honeypot bilinmiyor")
-
-        if str(info.get("is_mintable", "0")) == "1":
-            sonuc["kalite_ceza"] += 15
-            sonuc["risk_ceza"] += 15
-            sonuc["notlar"].append("Mint yetkisi aktif")
-        if str(info.get("is_blacklisted", "0")) == "1":
-            sonuc["risk_ceza"] += 20
-            sonuc["notlar"].append("Kara liste yetkisi var")
-
         owner = str(info.get("owner_address") or "").strip()
         if owner:
             devredildi = owner.lower() in ZERO_ADDRESSES
+            if devredildi:
+                sonuc["risk_delta"] += 4.0
+                sonuc["kalite_delta"] += 3.0
+            else:
+                sonuc["risk_delta"] -= 8.0
+                sonuc["notlar"].append("Sahiplik devredilmemiş")
             detay_tr.append(f"Sahiplik Devredildi mi: {'Evet' if devredildi else 'Hayır'} ({owner[:8]}...)")
         else:
+            sonuc["veri_delta"] -= 5.0
             detay_tr.append("Sahiplik Devredildi mi: Bilinmiyor")
 
         holder_count = info.get("holder_count")
         if holder_count is not None and str(holder_count).strip() != "":
             detay_tr.append(f"Holder Sayısı: {holder_count}")
+            try:
+                hc = int(float(holder_count))
+                if hc >= 500:
+                    sonuc["kalite_delta"] += 3.0
+                elif hc < 50:
+                    sonuc["kalite_delta"] -= 6.0
+            except Exception:
+                pass
 
         lp_holders = info.get("lp_holder_count")
         if lp_holders is not None and str(lp_holders).strip() != "":
             detay_tr.append(f"LP Holder Sayısı: {lp_holders}")
             try:
-                lp_val = int(lp_holders)
+                lp_val = int(float(lp_holders))
                 if lp_val <= 3:
-                    sonuc["risk_ceza"] += 10
-                    sonuc["notlar"].append(f"Düşük LP holder sayısı ({lp_val}) - risk cezası uygulandı")
+                    sonuc["risk_delta"] -= 10.0
+                    sonuc["notlar"].append(f"Düşük LP holder sayısı ({lp_val})")
+                elif lp_val >= 10:
+                    sonuc["risk_delta"] += 2.0
             except Exception:
                 pass
 
         mint_sol = info.get("mintable")
-        if isinstance(mint_sol, dict) and str(mint_sol.get("status", "0")) == "1":
-            sonuc["kalite_ceza"] += 20
-            sonuc["risk_ceza"] += 20
-            sonuc["notlar"].append("Solana mint yetkisi açık")
-            detay_tr.append("Solana Mint Yetkisi: Açık")
+        if isinstance(mint_sol, dict):
+            if str(mint_sol.get("status", "0")) == "1":
+                sonuc["kalite_delta"] -= 20.0
+                sonuc["risk_delta"] -= 20.0
+                sonuc["notlar"].append("Solana mint yetkisi açık")
+                detay_tr.append("Solana Mint Yetkisi: Açık")
+            else:
+                sonuc["risk_delta"] += 3.0
+                detay_tr.append("Solana Mint Yetkisi: Kapalı")
 
         freeze_sol = info.get("freezeable")
-        if isinstance(freeze_sol, dict) and str(freeze_sol.get("status", "0")) == "1":
-            sonuc["kritik_risk"] = True
-            sonuc["risk_ceza"] += 35
-            sonuc["notlar"].append("Solana freeze yetkisi açık")
-            detay_tr.append("Solana Freeze Yetkisi: Açık")
+        if isinstance(freeze_sol, dict):
+            if str(freeze_sol.get("status", "0")) == "1":
+                sonuc["kritik_risk"] = True
+                sonuc["risk_delta"] -= 35.0
+                sonuc["risk_cap"] = min(sonuc["risk_cap"], 25.0)
+                sonuc["notlar"].append("Solana freeze yetkisi açık (tavan 25)")
+                detay_tr.append("Solana Freeze Yetkisi: Açık")
+            else:
+                sonuc["risk_delta"] += 4.0
+                detay_tr.append("Solana Freeze Yetkisi: Kapalı")
 
         sonuc["detay_tr"] = detay_tr
         return sonuc
     except Exception as exc:
         sonuc["notlar"].append(f"Eksik Denetim: GoPlus hata ({exc})")
-        sonuc["veri_guveni_ceza"] += 15
+        sonuc["veri_delta"] -= 20.0
+        sonuc["risk_delta"] -= 15.0
         return sonuc
 
 
 def rugcheck_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
     sonuc: dict[str, Any] = {
         "ok": False,
-        "risk_ceza": 0,
+        "risk_delta": 0.0,
+        "veri_delta": 0.0,
+        "risk_cap": 100.0,
         "kritik_risk": False,
         "notlar": [],
     }
@@ -697,20 +801,27 @@ def rugcheck_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, An
         resp = requests.get(f"https://api.rugcheck.xyz/v1/tokens/{adres}/report", timeout=timeout)
         if resp.status_code != 200:
             sonuc["notlar"].append(f"Eksik Denetim: RugCheck HTTP {resp.status_code}")
+            sonuc["veri_delta"] -= 15.0
+            sonuc["risk_delta"] -= 12.0
             return sonuc
 
         data = resp.json() if resp.text else {}
         sonuc["ok"] = True
+        sonuc["veri_delta"] += 15.0
+
         norm_raw = data.get("score_normalised")
         if norm_raw is not None:
             norm_val = float(norm_raw)
             if norm_val >= 70:
                 sonuc["kritik_risk"] = True
-                sonuc["risk_ceza"] += 35
+                sonuc["risk_delta"] -= 35.0
+                sonuc["risk_cap"] = min(sonuc["risk_cap"], 30.0)
                 sonuc["notlar"].append(f"RugCheck yüksek risk ({norm_val})")
             elif norm_val >= 40:
-                sonuc["risk_ceza"] += 15
+                sonuc["risk_delta"] -= 15.0
                 sonuc["notlar"].append(f"RugCheck orta risk ({norm_val})")
+            elif norm_val < 20:
+                sonuc["risk_delta"] += 4.0
 
         for r in data.get("risks") or []:
             if not isinstance(r, dict):
@@ -719,21 +830,26 @@ def rugcheck_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, An
             name = str(r.get("name") or "Risk").strip()
             if lvl in {"danger", "high", "critical"}:
                 sonuc["kritik_risk"] = True
-                sonuc["risk_ceza"] += 20
+                sonuc["risk_delta"] -= 20.0
+                sonuc["risk_cap"] = min(sonuc["risk_cap"], 35.0)
                 sonuc["notlar"].append(f"RugCheck kritik: {name}")
             elif lvl in {"warn", "warning", "medium"}:
-                sonuc["risk_ceza"] += 8
+                sonuc["risk_delta"] -= 8.0
                 sonuc["notlar"].append(f"RugCheck uyarı: {name}")
         return sonuc
     except Exception as exc:
         sonuc["notlar"].append(f"Eksik Denetim: RugCheck hata ({exc})")
+        sonuc["veri_delta"] -= 15.0
+        sonuc["risk_delta"] -= 12.0
         return sonuc
 
 
 def solsniffer_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
     sonuc: dict[str, Any] = {
         "ok": False,
-        "risk_ceza": 0,
+        "risk_delta": 0.0,
+        "veri_delta": 0.0,
+        "risk_cap": 100.0,
         "kritik_risk": False,
         "notlar": [],
     }
@@ -748,6 +864,7 @@ def solsniffer_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, 
         )
         if resp.status_code != 200:
             sonuc["notlar"].append(f"Eksik Denetim: SolSniffer HTTP {resp.status_code}")
+            sonuc["veri_delta"] -= 8.0
             return sonuc
 
         data = resp.json() if resp.text else {}
@@ -762,29 +879,37 @@ def solsniffer_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, 
         )
         if ham is None:
             sonuc["notlar"].append("Eksik Denetim: SolSniffer skoru okunamadı")
+            sonuc["veri_delta"] -= 8.0
             return sonuc
 
         puan = float(ham)
         sonuc["ok"] = True
+        sonuc["veri_delta"] += 10.0
         if puan < 50:
             sonuc["kritik_risk"] = True
-            sonuc["risk_ceza"] += 25
+            sonuc["risk_delta"] -= 25.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 35.0)
             sonuc["notlar"].append(f"SolSniffer düşük skor ({puan})")
         elif puan < 70:
-            sonuc["risk_ceza"] += 12
+            sonuc["risk_delta"] -= 12.0
             sonuc["notlar"].append(f"SolSniffer orta skor ({puan})")
         elif puan < 80:
-            sonuc["risk_ceza"] += 5
+            sonuc["risk_delta"] -= 5.0
+        else:
+            sonuc["risk_delta"] += 3.0
         return sonuc
     except Exception as exc:
         sonuc["notlar"].append(f"Eksik Denetim: SolSniffer hata ({exc})")
+        sonuc["veri_delta"] -= 8.0
         return sonuc
 
 
 def cyberscope_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
     sonuc: dict[str, Any] = {
         "ok": False,
-        "risk_ceza": 0,
+        "risk_delta": 0.0,
+        "veri_delta": 0.0,
+        "risk_cap": 100.0,
         "kritik_risk": False,
         "notlar": [],
     }
@@ -803,10 +928,12 @@ def cyberscope_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, 
         if resp.status_code == 400:
             log(f"Cyberscope 400 ({cs_net}:{adres_temiz}) -> {resp.text[:180]}")
             sonuc["notlar"].append("Eksik Denetim: Cyberscope geçersiz istek/ağ (400)")
+            sonuc["veri_delta"] -= 8.0
             return sonuc
         if resp.status_code != 200:
             log(f"Cyberscope HTTP {resp.status_code} ({cs_net}:{adres_temiz}) -> {resp.text[:180]}")
             sonuc["notlar"].append(f"Eksik Denetim: Cyberscope HTTP {resp.status_code}")
+            sonuc["veri_delta"] -= 8.0
             return sonuc
 
         data = resp.json() if resp.text else {}
@@ -819,40 +946,43 @@ def cyberscope_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, 
         )
         if ham is None:
             sonuc["notlar"].append("Eksik Denetim: Cyberscope skoru okunamadı")
+            sonuc["veri_delta"] -= 8.0
             return sonuc
 
         puan = float(ham)
         sonuc["ok"] = True
+        sonuc["veri_delta"] += 10.0
         if puan < 50:
             sonuc["kritik_risk"] = True
-            sonuc["risk_ceza"] += 25
+            sonuc["risk_delta"] -= 25.0
+            sonuc["risk_cap"] = min(sonuc["risk_cap"], 35.0)
             sonuc["notlar"].append(f"Cyberscope düşük skor ({puan})")
         elif puan < 70:
-            sonuc["risk_ceza"] += 12
+            sonuc["risk_delta"] -= 12.0
             sonuc["notlar"].append(f"Cyberscope orta-düşük skor ({puan})")
         elif puan < 80:
-            sonuc["risk_ceza"] += 5
+            sonuc["risk_delta"] -= 5.0
+        else:
+            sonuc["risk_delta"] += 3.0
         return sonuc
     except Exception as exc:
         sonuc["notlar"].append(f"Eksik Denetim: Cyberscope hata ({exc})")
+        sonuc["veri_delta"] -= 8.0
         return sonuc
 
 
 def isthiscoinascam_sorgula(sembol: str, adres: str, timeout: int = 8) -> dict[str, Any]:
-    """Opsiyonel harici not: isthiscoinascam yanıtından harf notu veya erişim durumu okur."""
     sonuc: dict[str, Any] = {
         "ok": False,
         "rating": None,
         "not": "",
-        "risk_ceza": 0,
+        "risk_delta": 0.0,
         "kritik_risk": False,
     }
     if not ENABLE_ISTHISCOINASCAM_SCRAPE:
         return sonuc
 
-    sorgu = (sembol or "").strip()
-    if not sorgu or sorgu.upper() == "TOKEN":
-        sorgu = (adres or "").strip()
+    sorgu = (sembol or "").strip() or (adres or "").strip()
     if not sorgu:
         return sonuc
 
@@ -876,8 +1006,10 @@ def isthiscoinascam_sorgula(sembol: str, adres: str, timeout: int = 8) -> dict[s
         if rating:
             sonuc["not"] = f"IsThisCoinAScam: {rating}"
             if rating.startswith(("D", "F")):
-                sonuc["risk_ceza"] = 10
+                sonuc["risk_delta"] -= 10.0
                 sonuc["not"] += " (düşük not - ek kontrol)"
+            elif rating.startswith(("A", "B")):
+                sonuc["risk_delta"] += 3.0
         else:
             sonuc["not"] = "IsThisCoinAScam: Sayfa alındı, net harf notu yok"
         return sonuc
@@ -903,199 +1035,215 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
     zero_tax_ok = True
     kritik_risk = False
     eksik_denetim_var = False
+    risk_cap = 100.0
 
-    kalite = 68
+    # Temkinli-nötr başlangıç puanları (0-100)
+    kalite = 50.0
     if liq >= 100000:
-        kalite += 15
+        kalite += 14.0
     elif liq >= 30000:
-        kalite += 8
+        kalite += 7.0
 
     if impact_pct > 5.0:
-        kalite -= 18
+        kalite -= 18.0
         notlar.append(f"Yüksek fiyat etkisi (~%{impact_pct:.1f})")
     elif impact_pct > 2.5:
-        kalite -= 8
+        kalite -= 8.0
         notlar.append(f"Orta fiyat etkisi (~%{impact_pct:.1f})")
+    else:
+        kalite += 4.0
 
     if age_h is not None and age_h < 1.0:
-        kalite -= 10
+        kalite -= 10.0
         notlar.append("Havuz 1 saatten genç")
+    elif age_h is not None and age_h >= 24.0:
+        kalite += 5.0
 
-    momentum = 60
+    momentum = 50.0
     total_tx_1h = buys_1h + sells_1h
     if total_tx_1h >= 30:
         buy_ratio = buys_1h / max(1, total_tx_1h)
         if 0.45 <= buy_ratio <= 0.75:
-            momentum += 15
+            momentum += 14.0
         elif buy_ratio < 0.35:
-            momentum -= 20
+            momentum -= 20.0
             notlar.append("Satış baskısı ağırlıklı (1s)")
         elif buy_ratio > 0.92 and total_tx_1h > 100:
-            momentum -= 10
+            momentum -= 10.0
             notlar.append("Aşırı tek yönlü işlem yoğunluğu")
 
     vol_liq_ratio = vol_24h / max(1.0, liq)
     if vol_liq_ratio > 12.0 and abs(chg_1h) < 3.0:
-        momentum -= 20
+        momentum -= 20.0
         notlar.append("Yüksek hacim ama durgun fiyat (yapay hacim riski)")
     elif 0.5 <= vol_liq_ratio <= 8.0 and chg_1h > 0:
-        momentum += 15
+        momentum += 14.0
 
     if vol_1h > 0 and chg_1h < -15.0:
-        momentum -= 20
+        momentum -= 20.0
         notlar.append(f"1s sert geri çekilme (%{chg_1h:.1f})")
+    elif chg_1h >= 5.0 and vol_1h > 0:
+        momentum += 5.0
 
-    risk = 100
-    veri_guveni = 55
-    kaynak_basarili = 1
+    risk = 65.0
+    veri_guveni = 10.0
+    kaynak_basarili = 1  # DexScreener
 
     gecko = fetch_geckoterminal_pool(zincir, aday.get("pair_address", ""), adres=adres)
     if gecko["ok"]:
         kaynak_basarili += 1
-        veri_guveni += 15
+        veri_guveni += 15.0
+        risk += 3.0
         if gecko["liq_usd"] and liq > 0:
             diff_pct = abs(gecko["liq_usd"] - liq) / max(gecko["liq_usd"], liq) * 100.0
             if diff_pct > 35.0:
-                veri_guveni -= 20
+                veri_guveni -= 20.0
+                risk -= 8.0
                 notlar.append(f"DexScreener-GeckoTerminal likidite farkı (%{diff_pct:.0f})")
+            else:
+                veri_guveni += 3.0
     else:
         eksik_denetim_var = True
-        veri_guveni -= 10
+        veri_guveni -= 10.0
+        risk -= 5.0
         notlar.append("Eksik Denetim: GeckoTerminal çapraz verisi alınamadı")
 
     if age_h is None:
         eksik_denetim_var = True
-        veri_guveni -= 10
+        veri_guveni -= 8.0
         notlar.append("Eksik Denetim: Havuz yaşı bilgisi eksik")
 
     if zincir in EVM_CHAIN_IDS:
         hp = honeypot_sorgula(zincir, adres)
         notlar.extend(hp["notlar"])
-        veri_guveni -= hp.get("veri_guveni_ceza", 0)
+        veri_guveni += hp["veri_delta"]
+        risk += hp["risk_delta"]
+        risk_cap = min(risk_cap, hp["risk_cap"])
         if hp["ok"]:
             kaynak_basarili += 1
-            veri_guveni += 15
             if not hp["zero_tax"]:
                 zero_tax_ok = False
             if hp["kritik_risk"]:
                 kritik_risk = True
-            risk -= hp["risk_ceza"]
         else:
             eksik_denetim_var = True
-            risk -= 5
 
         gp = goplus_sorgula(zincir, adres)
         notlar.extend(gp["notlar"])
         goplus_detay_tr = gp.get("detay_tr") or []
-        veri_guveni -= gp.get("veri_guveni_ceza", 0)
+        veri_guveni += gp["veri_delta"]
+        risk += gp["risk_delta"]
+        kalite += gp["kalite_delta"]
+        risk_cap = min(risk_cap, gp["risk_cap"])
         if gp["ok"]:
             kaynak_basarili += 1
-            veri_guveni += 15
-            kalite -= gp["kalite_ceza"]
             if not gp["zero_tax"]:
                 zero_tax_ok = False
             if gp["kritik_risk"]:
                 kritik_risk = True
-            risk -= gp["risk_ceza"]
         else:
             eksik_denetim_var = True
-            veri_guveni -= 15
-            risk -= 15
 
         cs = cyberscope_sorgula(zincir, adres)
         notlar.extend(cs["notlar"])
+        veri_guveni += cs["veri_delta"]
+        risk += cs["risk_delta"]
+        risk_cap = min(risk_cap, cs["risk_cap"])
         if cs["ok"]:
             kaynak_basarili += 1
-            veri_guveni += 10
             if cs["kritik_risk"]:
                 kritik_risk = True
-            risk -= cs["risk_ceza"]
         else:
             eksik_denetim_var = True
-            veri_guveni -= 5
 
     elif zincir == "solana":
         gp = goplus_sorgula(zincir, adres)
         notlar.extend(gp["notlar"])
         goplus_detay_tr = gp.get("detay_tr") or []
-        veri_guveni -= gp.get("veri_guveni_ceza", 0)
+        veri_guveni += gp["veri_delta"]
+        risk += gp["risk_delta"]
+        kalite += gp["kalite_delta"]
+        risk_cap = min(risk_cap, gp["risk_cap"])
         if gp["ok"]:
             kaynak_basarili += 1
-            veri_guveni += 15
-            kalite -= gp["kalite_ceza"]
             if not gp["zero_tax"]:
                 zero_tax_ok = False
             if gp["kritik_risk"]:
                 kritik_risk = True
-            risk -= gp["risk_ceza"]
         else:
             eksik_denetim_var = True
-            veri_guveni -= 15
-            risk -= 15
 
         rc = rugcheck_sorgula(zincir, adres)
         notlar.extend(rc["notlar"])
+        veri_guveni += rc["veri_delta"]
+        risk += rc["risk_delta"]
+        risk_cap = min(risk_cap, rc["risk_cap"])
         if rc["ok"]:
             kaynak_basarili += 1
-            veri_guveni += 15
             if rc["kritik_risk"]:
                 kritik_risk = True
-            risk -= rc["risk_ceza"]
         else:
             eksik_denetim_var = True
-            veri_guveni -= 15
-            risk -= 15
 
         if SOLSNIFFER_API_KEY and solsniffer_calls_used < MAX_SOLSNIFFER_CALLS_PER_RUN:
             solsniffer_calls_used += 1
             ss = solsniffer_sorgula(zincir, adres)
             notlar.extend(ss["notlar"])
+            veri_guveni += ss["veri_delta"]
+            risk += ss["risk_delta"]
+            risk_cap = min(risk_cap, ss["risk_cap"])
             if ss["ok"]:
                 kaynak_basarili += 1
-                veri_guveni += 10
                 if ss["kritik_risk"]:
                     kritik_risk = True
-                risk -= ss["risk_ceza"]
+            else:
+                eksik_denetim_var = True
 
     istc = isthiscoinascam_sorgula(aday["sembol"], adres)
     if istc["not"]:
         notlar.append(istc["not"])
-    if istc["risk_ceza"]:
-        risk -= istc["risk_ceza"]
+    risk += istc["risk_delta"]
     if istc["kritik_risk"]:
         kritik_risk = True
+        risk_cap = min(risk_cap, 25.0)
 
-    kalite = max(0, min(100, kalite))
-    momentum = max(0, min(100, momentum))
-    veri_guveni = max(0, min(100, veri_guveni))
-    risk = max(0, min(100, risk))
-    if eksik_denetim_var and risk > 85:
-        risk = 85
+    temiz_notlar: list[str] = []
+    for n in notlar:
+        if n not in temiz_notlar:
+            temiz_notlar.append(n)
 
-    data_factor = 0.72 + (0.28 * (veri_guveni / 100.0))
-    raw_genel = ((kalite * 0.30) + (momentum * 0.25) + (risk * 0.45)) * data_factor
-    genel_skor = int(round(max(0.0, min(100.0, raw_genel))))
+    kalite_i = clamp_100(kalite)
+    momentum_i = clamp_100(momentum)
+    veri_i = clamp_100(veri_guveni)
 
-    if kritik_risk or not zero_tax_ok or risk < 45:
+    if eksik_denetim_var:
+        risk_cap = min(risk_cap, 85.0)
+    risk_i = clamp_100(min(risk, risk_cap))
+
+    confidence_factor = 0.55 + (0.45 * (veri_i / 100.0))
+    raw_genel = ((kalite_i * 0.25) + (momentum_i * 0.20) + (risk_i * 0.55)) * confidence_factor
+    genel_skor = clamp_100(raw_genel)
+
+    if kritik_risk or not zero_tax_ok or risk_i < 45:
         sinif = "Uzak dur"
-        if genel_skor > 79:
-            genel_skor = 79
-    elif genel_skor >= MIN_CANDIDATE_SCORE and veri_guveni >= MIN_DATA_CONFIDENCE:
+        if genel_skor > 39:
+            genel_skor = 39
+    elif genel_skor >= MIN_CANDIDATE_SCORE and veri_i >= MIN_DATA_CONFIDENCE:
         sinif = "Aday"
     else:
         sinif = "İzle"
 
     return {
-        "kalite": kalite,
-        "momentum": momentum,
-        "risk": risk,
-        "veri_guveni": veri_guveni,
+        "kalite": kalite_i,
+        "momentum": momentum_i,
+        "risk": risk_i,
+        "veri_guveni": veri_i,
         "genel_skor": genel_skor,
         "sinif": sinif,
         "zero_tax_ok": zero_tax_ok,
         "kritik_risk": kritik_risk,
         "kaynak_sayisi": kaynak_basarili,
-        "notlar": notlar,
+        "notlar": temiz_notlar,
         "goplus_detay_tr": goplus_detay_tr,
         "solsniffer_calls_used": solsniffer_calls_used,
     }
@@ -1217,7 +1365,7 @@ def send_telegram_alert(text: str) -> None:
 
 
 def main() -> None:
-    log("Dex_Score_Bot (4-Puan + Tam Türkçe GoPlus + Hacim/İşlem) başladı.")
+    log("Dex_Score_Bot (Tavan/Veto + 0-100 Dengeli Puanlama) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1256,7 +1404,7 @@ def main() -> None:
             record_new_signal(kayitlar, aday, res, SIGNAL_PERF_FILE)
 
         gerekce_satirlari = (
-            "\n".join(f"  - {n}" for n in res["notlar"][:6])
+            "\n".join(f"  - {n}" for n in res["notlar"][:8])
             if res["notlar"]
             else "  - Kritik bulgu yok"
         )

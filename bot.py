@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ GOPLUS_APP_KEY = os.getenv("GOPLUS_APP_KEY", "").strip()
 GOPLUS_APP_SECRET = os.getenv("GOPLUS_APP_SECRET", "").strip()
 SOLSNIFFER_API_KEY = os.getenv("SOLSNIFFER_API_KEY", "").strip()
 CYBERSCOPE_API_KEY = os.getenv("CYBERSCOPE_API_KEY", "").strip()
+ENABLE_ISTHISCOINASCAM_SCRAPE = os.getenv("ENABLE_ISTHISCOINASCAM_SCRAPE", "0").strip() == "1"
 SEEN_TOKENS_FILE = os.getenv("SEEN_TOKENS_FILE", "gorulen_tokenler.json").strip()
 SIGNAL_PERF_FILE = os.getenv("SIGNAL_PERF_FILE", "sinyal_performans.json").strip()
 
@@ -810,6 +812,54 @@ def cyberscope_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, 
         return sonuc
 
 
+def isthiscoinascam_sorgula(sembol: str, adres: str, timeout: int = 8) -> dict[str, Any]:
+    """Opsiyonel harici not: isthiscoinascam arama/sayfa yanitindan harf notu veya erisim durumu okur."""
+    sonuc: dict[str, Any] = {
+        "ok": False,
+        "rating": None,
+        "not": "",
+        "risk_ceza": 0,
+        "kritik_risk": False,
+    }
+    if not ENABLE_ISTHISCOINASCAM_SCRAPE:
+        return sonuc
+
+    sorgu = (sembol or "").strip()
+    if not sorgu or sorgu.upper() == "TOKEN":
+        sorgu = (adres or "").strip()
+    if not sorgu:
+        return sonuc
+
+    url = f"https://isthiscoinascam.com/?q={urllib.parse.quote(sorgu)}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; DexScoreBot/1.0)",
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        if resp.status_code != 200:
+            sonuc["not"] = f"IsThisCoinAScam: HTTP {resp.status_code} (puanlanmadi)"
+            return sonuc
+
+        html = resp.text or ""
+        m_rate = re.search(r"\bRated\s+([A-F][+-]?)\b", html, flags=re.IGNORECASE)
+        rating = m_rate.group(1).upper() if m_rate else None
+        sonuc["ok"] = True
+        sonuc["rating"] = rating
+
+        if rating:
+            sonuc["not"] = f"IsThisCoinAScam: {rating}"
+            if rating.startswith(("D", "F")):
+                sonuc["risk_ceza"] = 10
+                sonuc["not"] += " (dusuk not - ek kontrol)"
+        else:
+            sonuc["not"] = "IsThisCoinAScam: Sayfa alindi, net harf notu yok"
+        return sonuc
+    except Exception as exc:
+        sonuc["not"] = f"IsThisCoinAScam: Erisilemedi ({exc})"
+        return sonuc
+
+
 def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> dict[str, Any]:
     zincir = aday["zincir"]
     adres = aday["adres"]
@@ -977,6 +1027,14 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
                 if ss["kritik_risk"]:
                     kritik_risk = True
                 risk -= ss["risk_ceza"]
+
+    istc = isthiscoinascam_sorgula(aday["sembol"], adres)
+    if istc["not"]:
+        notlar.append(istc["not"])
+    if istc["risk_ceza"]:
+        risk -= istc["risk_ceza"]
+    if istc["kritik_risk"]:
+        kritik_risk = True
 
     kalite = max(0, min(100, kalite))
     momentum = max(0, min(100, momentum))
@@ -1162,7 +1220,7 @@ def main() -> None:
             record_new_signal(kayitlar, aday, res, SIGNAL_PERF_FILE)
 
         gerekce_satirlari = (
-            "\n".join(f"  - {n}" for n in res["notlar"][:4])
+            "\n".join(f"  - {n}" for n in res["notlar"][:5])
             if res["notlar"]
             else "  - Kritik bulgu yok"
         )

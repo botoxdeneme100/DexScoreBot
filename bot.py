@@ -1037,7 +1037,6 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
     eksik_denetim_var = False
     risk_cap = 100.0
 
-    # Temkinli-nötr başlangıç puanları (0-100)
     kalite = 50.0
     if liq >= 100000:
         kalite += 14.0
@@ -1087,7 +1086,7 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
 
     risk = 65.0
     veri_guveni = 10.0
-    kaynak_basarili = 1  # DexScreener
+    kaynak_basarili = 1
 
     gecko = fetch_geckoterminal_pool(zincir, aday.get("pair_address", ""), adres=adres)
     if gecko["ok"]:
@@ -1365,7 +1364,7 @@ def send_telegram_alert(text: str) -> None:
 
 
 def main() -> None:
-    log("Dex_Score_Bot (Tavan/Veto + 0-100 Dengeli Puanlama) başladı.")
+    log("Dex_Score_Bot (Tavan/Veto + Sade Telegram + Holder Bilgisi) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1403,16 +1402,27 @@ def main() -> None:
             alert_count += 1
             record_new_signal(kayitlar, aday, res, SIGNAL_PERF_FILE)
 
+        # Puanlamaya dahil edilen gürültü/eksik denetim satırları mesajda gizlenir
+        kritik_notlar = [
+            n for n in res["notlar"]
+            if not n.startswith("Eksik Denetim:")
+            and n != "Havuz 1 saatten genç"
+        ]
         gerekce_satirlari = (
-            "\n".join(f"  - {n}" for n in res["notlar"][:8])
-            if res["notlar"]
-            else "  - Kritik bulgu yok"
+            "\n".join(f"  - {n}" for n in kritik_notlar[:5])
+            if kritik_notlar
+            else "  - Ek uyarı yok"
         )
 
-        goplus_blogu = ""
-        if res["goplus_detay_tr"]:
-            maddeler = "\n".join(f"    • {d}" for d in res["goplus_detay_tr"])
-            goplus_blogu = f"\n  Go+ Detay:\n{maddeler}"
+        # Go+ detayından yalnızca Holder / LP Holder bilgisi korunur
+        holder_satirlari = [
+            d for d in (res.get("goplus_detay_tr") or [])
+            if d.startswith(("Holder Sayısı:", "LP Holder Sayısı:"))
+        ]
+        holder_blogu = ""
+        if holder_satirlari:
+            maddeler = "\n".join(f"    • {d}" for d in holder_satirlari)
+            holder_blogu = f"\n  Holder Bilgisi:\n{maddeler}"
 
         hacim_satiri = (
             f"  Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b> | "
@@ -1427,7 +1437,7 @@ def main() -> None:
             f"  Kriterler: Kalite <b>{res['kalite']}</b> · Momentum <b>{res['momentum']}</b> · "
             f"Risk <b>{res['risk']}</b> · Veri Güveni <b>{res['veri_guveni']}</b>\n"
             f"  Kontrat: <code>{aday['adres']}</code>\n"
-            f"{gerekce_satirlari}{goplus_blogu}"
+            f"{gerekce_satirlari}{holder_blogu}"
         )
         incelenen_raporlar.append(coin_blogu)
 

@@ -113,6 +113,122 @@ def save_seen_tokens(path_str: str, seen: set[str]) -> None:
     save_json_file(path_str, trimmed)
 
 
+def _pair_to_candidate(pair: dict[str, Any], now_ts: int, kaynak: str) -> dict[str, Any] | None:
+    chain_id = str(pair.get("chainId") or "").lower().strip()
+    if chain_id != "solana" and chain_id not in EVM_CHAIN_IDS:
+        return None
+
+    base_token = pair.get("baseToken") or {}
+    address = str(base_token.get("address") or "").strip()
+    pair_address = str(pair.get("pairAddress") or "").strip()
+    if not address:
+        return None
+
+    liq_usd = float((pair.get("liquidity") or {}).get("usd") or 0.0)
+    if liq_usd < MIN_LIQUIDITY_USD:
+        return None
+
+    txns_h1 = ((pair.get("txns") or {}).get("h1") or {})
+    buys_h1 = int(txns_h1.get("buys") or 0)
+    sells_h1 = int(txns_h1.get("sells") or 0)
+    vol_h24 = float((pair.get("volume") or {}).get("h24") or 0.0)
+    vol_h1 = float((pair.get("volume") or {}).get("h1") or 0.0)
+    price_change_h1 = float((pair.get("priceChange") or {}).get("h1") or 0.0)
+    price_usd = float(pair.get("priceUsd") or 0.0)
+
+    created_at_ms = pair.get("pairCreatedAt")
+    age_hours = None
+    if created_at_ms:
+        try:
+            age_hours = max(0.0, (now_ts - (float(created_at_ms) / 1000.0)) / 3600.0)
+        except Exception:
+            age_hours = None
+
+    sample_trade_usd = 1000.0
+    est_price_impact_pct = (sample_trade_usd / (liq_usd + sample_trade_usd)) * 100.0
+
+    return {
+        "key": f"{chain_id}:{address.lower()}",
+        "zincir": chain_id,
+        "adres": address,
+        "pair_address": pair_address,
+        "sembol": str(base_token.get("symbol") or "TOKEN").strip(),
+        "ad": str(base_token.get("name") or "").strip(),
+        "likidite_usd": liq_usd,
+        "fiyat_usd": price_usd,
+        "hacim_24s": vol_h24,
+        "hacim_1s": vol_h1,
+        "fiyat_degisim_1s": price_change_h1,
+        "alis_1s": buys_h1,
+        "satis_1s": sells_h1,
+        "yas_saat": age_hours,
+        "tahmini_fiyat_etkisi_pct": est_price_impact_pct,
+        "url": str(pair.get("url") or "").strip(),
+        "kesif_kaynagi": kaynak,
+    }
+
+
+def fetch_dexscreener_new_tokens(now_ts: int, seen_pairs: set[str]) -> list[dict[str, Any]]:
+    """DexScreener son profil ve boost akisindan yeni/guncel token havuzlarini ceker."""
+    endpoints = [
+        ("profiles", "https://api.dexscreener.com/token-profiles/latest/v1"),
+        ("boosts", "https://api.dexscreener.com/token-boosts/latest/v1"),
+    ]
+    by_chain: dict[str, list[str]] = {}
+
+    for etiket, url in endpoints:
+        try:
+            resp = requests.get(url, timeout=12)
+            if resp.status_code != 200:
+                log(f"DexScreener {etiket} hatasi: HTTP {resp.status_code}")
+                continue
+            raw = resp.json()
+            items = raw if isinstance(raw, list) else (raw.get("data") or []) if isinstance(raw, dict) else []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                chain_id = str(item.get("chainId") or "").lower().strip()
+                addr = str(item.get("tokenAddress") or "").strip()
+                if not addr or (chain_id != "solana" and chain_id not in EVM_CHAIN_IDS):
+                    continue
+                key = f"{chain_id}:{addr.lower()}"
+                if key in seen_pairs:
+                    continue
+                bucket = by_chain.setdefault(chain_id, [])
+                if addr not in bucket and len(bucket) < 30:
+                    bucket.append(addr)
+        except Exception as exc:
+            log(f"DexScreener {etiket} istisna: {exc}")
+
+    yeni_adaylar: list[dict[str, Any]] = []
+    for chain_id, addresses in by_chain.items():
+        if not addresses:
+            continue
+        joined = ",".join(addresses[:30])
+        url = f"https://api.dexscreener.com/tokens/v1/{chain_id}/{joined}"
+        try:
+            resp = requests.get(url, timeout=12)
+            if resp.status_code != 200:
+                log(f"DexScreener tokens v1 hatasi ({chain_id}): HTTP {resp.status_code}")
+                continue
+            data = resp.json()
+            pairs = data if isinstance(data, list) else (data.get("pairs") or []) if isinstance(data, dict) else []
+            for pair in pairs:
+                if not isinstance(pair, dict):
+                    continue
+                cand = _pair_to_candidate(pair, now_ts, "dex_new_feed")
+                if not cand or cand["key"] in seen_pairs:
+                    continue
+                seen_pairs.add(cand["key"])
+                yeni_adaylar.append(cand)
+        except Exception as exc:
+            log(f"DexScreener tokens v1 istisna ({chain_id}): {exc}")
+
+    # En genc havuzlari one al (yas_saat None olanlar en sona)
+    yeni_adaylar.sort(key=lambda x: (x["yas_saat"] is None, x["yas_saat"] if x["yas_saat"] is not None else 1e9))
+    return yeni_adaylar
+
+
 def fetch_geckoterminal_pool(zincir: str, pair_address: str, timeout: int = 8) -> dict[str, Any]:
     """DexScreener verisini capraz dogrulamak icin GeckoTerminal havuz verisi ceker."""
     network = GECKO_NETWORK_MAP.get(zincir.lower())
@@ -145,6 +261,12 @@ def fetch_dexscreener_candidates(limit_per_query: int = 12) -> list[dict[str, An
     seen_pairs: set[str] = set()
     now_ts = utc_now_ts()
 
+    # 1) Yeni profil / boost akisi (New Pairs'e en yakin resmi besleme)
+    yeni_akis = fetch_dexscreener_new_tokens(now_ts, seen_pairs)
+    adaylar.extend(yeni_akis)
+    log(f"DexScreener yeni akis aday sayisi: {len(yeni_akis)}")
+
+    # 2) Arama terimleriyle tamamlayici havuzlar
     for term in DEXSCREENER_SEARCH_TERMS:
         url = "https://api.dexscreener.com/latest/dex/search"
         try:
@@ -161,64 +283,12 @@ def fetch_dexscreener_candidates(limit_per_query: int = 12) -> list[dict[str, An
             for pair in pairs:
                 if not isinstance(pair, dict):
                     continue
-                chain_id = str(pair.get("chainId") or "").lower().strip()
-                if chain_id != "solana" and chain_id not in EVM_CHAIN_IDS:
+                cand = _pair_to_candidate(pair, now_ts, "dex_search")
+                if not cand or cand["key"] in seen_pairs:
                     continue
 
-                base_token = pair.get("baseToken") or {}
-                address = str(base_token.get("address") or "").strip()
-                pair_address = str(pair.get("pairAddress") or "").strip()
-                if not address:
-                    continue
-
-                unique_key = f"{chain_id}:{address.lower()}"
-                if unique_key in seen_pairs:
-                    continue
-
-                liq_usd = float((pair.get("liquidity") or {}).get("usd") or 0.0)
-                if liq_usd < MIN_LIQUIDITY_USD:
-                    continue
-
-                txns_h1 = ((pair.get("txns") or {}).get("h1") or {})
-                buys_h1 = int(txns_h1.get("buys") or 0)
-                sells_h1 = int(txns_h1.get("sells") or 0)
-                vol_h24 = float((pair.get("volume") or {}).get("h24") or 0.0)
-                vol_h1 = float((pair.get("volume") or {}).get("h1") or 0.0)
-                price_change_h1 = float((pair.get("priceChange") or {}).get("h1") or 0.0)
-                price_usd = float(pair.get("priceUsd") or 0.0)
-
-                created_at_ms = pair.get("pairCreatedAt")
-                age_hours = None
-                if created_at_ms:
-                    try:
-                        age_hours = max(0.0, (now_ts - (float(created_at_ms) / 1000.0)) / 3600.0)
-                    except Exception:
-                        age_hours = None
-
-                sample_trade_usd = 1000.0
-                est_price_impact_pct = (sample_trade_usd / (liq_usd + sample_trade_usd)) * 100.0
-
-                seen_pairs.add(unique_key)
-                adaylar.append(
-                    {
-                        "key": unique_key,
-                        "zincir": chain_id,
-                        "adres": address,
-                        "pair_address": pair_address,
-                        "sembol": str(base_token.get("symbol") or "TOKEN").strip(),
-                        "ad": str(base_token.get("name") or "").strip(),
-                        "likidite_usd": liq_usd,
-                        "fiyat_usd": price_usd,
-                        "hacim_24s": vol_h24,
-                        "hacim_1s": vol_h1,
-                        "fiyat_degisim_1s": price_change_h1,
-                        "alis_1s": buys_h1,
-                        "satis_1s": sells_h1,
-                        "yas_saat": age_hours,
-                        "tahmini_fiyat_etkisi_pct": est_price_impact_pct,
-                        "url": str(pair.get("url") or "").strip(),
-                    }
-                )
+                seen_pairs.add(cand["key"])
+                adaylar.append(cand)
                 count_for_term += 1
                 if count_for_term >= limit_per_query:
                     break
@@ -238,16 +308,22 @@ def honeypot_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, An
         "notlar": [],
     }
     chain_id = EVM_CHAIN_IDS.get(zincir.lower())
-    if not chain_id:
+    adres_temiz = (adres or "").strip()
+    if not chain_id or not adres_temiz.startswith("0x"):
         return sonuc
 
     try:
         resp = requests.get(
             "https://api.honeypot.is/v2/IsHoneypot",
-            params={"address": adres, "chainID": chain_id},
+            params={"address": adres_temiz, "chainID": chain_id},
             timeout=timeout,
         )
+        if resp.status_code == 404:
+            log(f"Honeypot 404 ({zincir}:{adres_temiz}) -> {resp.text[:180]}")
+            sonuc["notlar"].append("Eksik Denetim: Honeypot kaydi bulunamadi (404)")
+            return sonuc
         if resp.status_code != 200:
+            log(f"Honeypot HTTP {resp.status_code} ({zincir}:{adres_temiz}) -> {resp.text[:180]}")
             sonuc["notlar"].append(f"Eksik Denetim: Honeypot HTTP {resp.status_code}")
             return sonuc
 
@@ -494,17 +570,23 @@ def cyberscope_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, 
         "notlar": [],
     }
     cs_net = CYBERSCOPE_CHAIN_MAP.get(zincir.lower())
-    if not cs_net or not CYBERSCOPE_API_KEY:
+    adres_temiz = (adres or "").strip()
+    if not cs_net or not CYBERSCOPE_API_KEY or not adres_temiz:
         return sonuc
 
     try:
         resp = requests.get(
             "https://app.cyberscope.io/api/score",
-            params={"address": adres, "network": cs_net},
+            params={"address": adres_temiz, "network": cs_net},
             headers={"x-api-key": CYBERSCOPE_API_KEY, "Accept": "application/json"},
             timeout=timeout,
         )
+        if resp.status_code == 400:
+            log(f"Cyberscope 400 ({cs_net}:{adres_temiz}) -> {resp.text[:180]}")
+            sonuc["notlar"].append("Eksik Denetim: Cyberscope gecersiz istek/ag (400)")
+            return sonuc
         if resp.status_code != 200:
+            log(f"Cyberscope HTTP {resp.status_code} ({cs_net}:{adres_temiz}) -> {resp.text[:180]}")
             sonuc["notlar"].append(f"Eksik Denetim: Cyberscope HTTP {resp.status_code}")
             return sonuc
 
@@ -631,8 +713,8 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
             risk -= hp["risk_ceza"]
         else:
             eksik_denetim_var = True
-            veri_guveni -= 15
-            risk -= 15
+            veri_guveni -= 10
+            risk -= 5
 
         gp = goplus_sorgula(zincir, adres)
         notlar.extend(gp["notlar"])
@@ -660,8 +742,7 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
             risk -= cs["risk_ceza"]
         else:
             eksik_denetim_var = True
-            veri_guveni -= 8
-            risk -= 8
+            veri_guveni -= 5
 
     elif zincir == "solana":
         gp = goplus_sorgula(zincir, adres)

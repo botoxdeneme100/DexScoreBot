@@ -33,7 +33,7 @@ jobs:
           path: |
             gorulen_tokenler.json
             sinyal_performans.json
-          key: seen-tokens-${{ github.run_id }}
+          key: seen-tokens-${{ github.run_number }}-${{ github.run_id }}
           restore-keys: |
             seen-tokens-
 
@@ -48,8 +48,12 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GOPLUS_APP_KEY: ${{ secrets.GOPLUS_APP_KEY }}
           GOPLUS_APP_SECRET: ${{ secrets.GOPLUS_APP_SECRET }}
-          SEEN_TOKENS_FILE: gorulen_tokenler.json
-          SIGNAL_PERF_FILE: sinyal_performans.json
           SOLSNIFFER_API_KEY: ${{ secrets.SOLSNIFFER_API_KEY }}
           CYBERSCOPE_API_KEY: ${{ secrets.CYBERSCOPE_API_KEY }}
-        run: python bot.py
+          COINSTATS_API_KEY: ${{ secrets.COINSTATS_API_KEY }}
+          CRYPTORANK_API_KEY: ${{ secrets.CRYPTORANK_API_KEY }}
+          DEXPAPRIKA_API_KEY: ${{ secrets.DEXPAPRIKA_API_KEY }}
+          ENABLE_ISTHISCOINASCAM_SCRAPE: "0"
+          SEEN_TOKENS_FILE: gorulen_tokenler.json
+          SIGNAL_PERF_FILE: sinyal_performans.json
+        run: python bot.py --scan

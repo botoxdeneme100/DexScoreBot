@@ -19,6 +19,7 @@ GOPLUS_APP_SECRET = os.getenv("GOPLUS_APP_SECRET", "").strip()
 SOLSNIFFER_API_KEY = os.getenv("SOLSNIFFER_API_KEY", "").strip()
 CYBERSCOPE_API_KEY = os.getenv("CYBERSCOPE_API_KEY", "").strip()
 COINSTATS_API_KEY = os.getenv("COINSTATS_API_KEY", "").strip()
+CRYPTORANK_API_KEY = os.getenv("CRYPTORANK_API_KEY", "").strip()
 ENABLE_ISTHISCOINASCAM_SCRAPE = os.getenv("ENABLE_ISTHISCOINASCAM_SCRAPE", "0").strip() == "1"
 SEEN_TOKENS_FILE = os.getenv("SEEN_TOKENS_FILE", "gorulen_tokenler.json").strip()
 SIGNAL_PERF_FILE = os.getenv("SIGNAL_PERF_FILE", "sinyal_performans.json").strip()
@@ -32,6 +33,7 @@ MIN_DATA_CONFIDENCE = 60
 MAX_CANDIDATES_PER_RUN = 35
 MAX_SOLSNIFFER_CALLS_PER_RUN = 5
 MAX_COINSTATS_CALLS_PER_RUN = 3
+MAX_CRYPTORANK_CALLS_PER_RUN = 2
 MAX_TELEGRAM_MSG_LEN = 3800
 TELEGRAM_CHUNK_DELAY_SEC = 1.2
 
@@ -1095,6 +1097,44 @@ def coinstats_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, A
         return sonuc
 
 
+def cryptorank_sorgula(sembol: str, timeout: int = 10) -> dict[str, Any]:
+    sonuc: dict[str, Any] = {
+        "ok": False,
+        "risk_delta": 0.0,
+        "veri_delta": 0.0,
+        "notlar": [],
+    }
+    sembol_temiz = (sembol or "").strip().upper()
+    if not CRYPTORANK_API_KEY or not sembol_temiz:
+        return sonuc
+
+    try:
+        resp = requests.get(
+            "https://api.cryptorank.io/v3/currencies/list",
+            params={"symbols": sembol_temiz, "api_key": CRYPTORANK_API_KEY},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            sonuc["notlar"].append(f"Eksik Denetim: CryptoRank HTTP {resp.status_code}")
+            sonuc["veri_delta"] -= 3.0
+            return sonuc
+
+        payload = resp.json() if resp.text else {}
+        items = payload.get("data") if isinstance(payload, dict) else []
+        if not items:
+            sonuc["notlar"].append("CryptoRank: Kayıt yok (yeni DEX token)")
+            return sonuc
+
+        sonuc["ok"] = True
+        sonuc["veri_delta"] += 8.0
+        sonuc["risk_delta"] += 2.0
+        return sonuc
+    except Exception as exc:
+        sonuc["notlar"].append(f"Eksik Denetim: CryptoRank hata ({exc})")
+        sonuc["veri_delta"] -= 3.0
+        return sonuc
+
+
 def isthiscoinascam_sorgula(sembol: str, adres: str, timeout: int = 8) -> dict[str, Any]:
     sonuc: dict[str, Any] = {
         "ok": False,
@@ -1146,6 +1186,7 @@ def evaluate_four_scores(
     aday: dict[str, Any],
     solsniffer_calls_used: int = 0,
     coinstats_calls_used: int = 0,
+    cryptorank_calls_used: int = 0,
 ) -> dict[str, Any]:
     zincir = aday["zincir"]
     adres = aday["adres"]
@@ -1334,6 +1375,15 @@ def evaluate_four_scores(
                 if ss["kritik_risk"]:
                     kritik_risk = True
 
+    if CRYPTORANK_API_KEY and cryptorank_calls_used < MAX_CRYPTORANK_CALLS_PER_RUN:
+        cryptorank_calls_used += 1
+        cr = cryptorank_sorgula(aday["sembol"])
+        notlar.extend(cr["notlar"])
+        veri_guveni += cr["veri_delta"]
+        risk += cr["risk_delta"]
+        if cr["ok"]:
+            kaynak_basarili += 1
+
     istc = isthiscoinascam_sorgula(aday["sembol"], adres)
     if istc["not"]:
         notlar.append(istc["not"])
@@ -1382,6 +1432,7 @@ def evaluate_four_scores(
         "goplus_detay_tr": goplus_detay_tr,
         "solsniffer_calls_used": solsniffer_calls_used,
         "coinstats_calls_used": coinstats_calls_used,
+        "cryptorank_calls_used": cryptorank_calls_used,
     }
 
 
@@ -1614,7 +1665,12 @@ def handle_telegram_message(chat_id: str, text: str) -> None:
         send_telegram_to_chat(chat_id, f"⚠️ Havuz bulunamadı: <code>{adres}</code>")
         return
 
-    res = evaluate_four_scores(aday, solsniffer_calls_used=0, coinstats_calls_used=0)
+    res = evaluate_four_scores(
+        aday,
+        solsniffer_calls_used=0,
+        coinstats_calls_used=0,
+        cryptorank_calls_used=0,
+    )
     kart = format_coin_card(aday, res)
     send_telegram_to_chat(chat_id, f"💬 <b>Anlık Sorgu Sonucu</b>\n\n{kart}")
 
@@ -1664,7 +1720,7 @@ def listen_telegram_questions() -> None:
 
 
 def run_scan() -> None:
-    log("Dex_Score_Bot (Tavan/Veto + Renkli Satır Satır + Kriterli + Kontratlı + CoinStats) başladı.")
+    log("Dex_Score_Bot (Tavan/Veto + Renkli Satır Satır + Kriterli + Kontratlı + CoinStats + CryptoRank) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1672,6 +1728,7 @@ def run_scan() -> None:
 
     solsniffer_calls_used = 0
     coinstats_calls_used = 0
+    cryptorank_calls_used = 0
     alert_count = 0
     evaluated_count = 0
     incelenen_raporlar: list[str] = []
@@ -1682,9 +1739,15 @@ def run_scan() -> None:
             continue
 
         evaluated_count += 1
-        res = evaluate_four_scores(aday, solsniffer_calls_used, coinstats_calls_used)
+        res = evaluate_four_scores(
+            aday,
+            solsniffer_calls_used,
+            coinstats_calls_used,
+            cryptorank_calls_used,
+        )
         solsniffer_calls_used = res["solsniffer_calls_used"]
         coinstats_calls_used = res["coinstats_calls_used"]
+        cryptorank_calls_used = res["cryptorank_calls_used"]
         seen_tokens.add(key)
 
         alis_1s = int(aday["alis_1s"])

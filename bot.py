@@ -20,6 +20,7 @@ SOLSNIFFER_API_KEY = os.getenv("SOLSNIFFER_API_KEY", "").strip()
 CYBERSCOPE_API_KEY = os.getenv("CYBERSCOPE_API_KEY", "").strip()
 COINSTATS_API_KEY = os.getenv("COINSTATS_API_KEY", "").strip()
 CRYPTORANK_API_KEY = os.getenv("CRYPTORANK_API_KEY", "").strip()
+DEXPAPRIKA_API_KEY = os.getenv("DEXPAPRIKA_API_KEY", "").strip()
 ENABLE_ISTHISCOINASCAM_SCRAPE = os.getenv("ENABLE_ISTHISCOINASCAM_SCRAPE", "0").strip() == "1"
 SEEN_TOKENS_FILE = os.getenv("SEEN_TOKENS_FILE", "gorulen_tokenler.json").strip()
 SIGNAL_PERF_FILE = os.getenv("SIGNAL_PERF_FILE", "sinyal_performans.json").strip()
@@ -34,6 +35,7 @@ MAX_CANDIDATES_PER_RUN = 35
 MAX_SOLSNIFFER_CALLS_PER_RUN = 5
 MAX_COINSTATS_CALLS_PER_RUN = 3
 MAX_CRYPTORANK_CALLS_PER_RUN = 2
+MAX_DEXPAPRIKA_CALLS_PER_RUN = 8
 MAX_TELEGRAM_MSG_LEN = 3800
 TELEGRAM_CHUNK_DELAY_SEC = 1.2
 
@@ -58,6 +60,13 @@ GECKO_NETWORK_MAP = {
 }
 
 GECKO_TO_CHAIN_MAP = {v: k for k, v in GECKO_NETWORK_MAP.items()}
+
+DEXPAPRIKA_NETWORK_MAP = {
+    "solana": "solana",
+    "ethereum": "ethereum",
+    "base": "base",
+    "bsc": "bsc",
+}
 
 CYBERSCOPE_CHAIN_MAP = {
     "ethereum": "eth",
@@ -423,6 +432,54 @@ def fetch_geckoterminal_pool(zincir: str, pair_address: str, adres: str = "", ti
                 }
 
     return {"ok": False, "liq_usd": None, "vol_24h": None, "price_usd": None}
+
+
+def dexpaprika_sorgula(zincir: str, adres: str, timeout: int = 8) -> dict[str, Any]:
+    sonuc: dict[str, Any] = {
+        "ok": False,
+        "liq_usd": None,
+        "price_usd": None,
+        "veri_delta": 0.0,
+        "risk_delta": 0.0,
+        "notlar": [],
+    }
+    network = DEXPAPRIKA_NETWORK_MAP.get(zincir.lower())
+    adres_temiz = (adres or "").strip()
+    if not network or not adres_temiz:
+        return sonuc
+
+    headers = {"Accept": "application/json"}
+    if DEXPAPRIKA_API_KEY:
+        headers["Authorization"] = f"Bearer {DEXPAPRIKA_API_KEY}"
+
+    try:
+        resp = requests.get(
+            f"https://api.dexpaprika.com/networks/{network}/tokens/{adres_temiz}",
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code == 404:
+            sonuc["notlar"].append("DexPaprika: Kayıt yok (çok yeni havuz)")
+            return sonuc
+        if resp.status_code != 200:
+            sonuc["notlar"].append(f"Eksik Denetim: DexPaprika HTTP {resp.status_code}")
+            sonuc["veri_delta"] -= 3.0
+            return sonuc
+
+        data = resp.json() if resp.text else {}
+        summary = data.get("summary") if isinstance(data, dict) else {}
+        liq = (summary or {}).get("liquidity_usd") or data.get("liquidity_usd")
+        price = (summary or {}).get("price_usd") or data.get("price_usd")
+
+        sonuc["ok"] = True
+        sonuc["veri_delta"] += 12.0
+        sonuc["liq_usd"] = float(liq) if liq is not None else None
+        sonuc["price_usd"] = float(price) if price is not None else None
+        return sonuc
+    except Exception as exc:
+        sonuc["notlar"].append(f"Eksik Denetim: DexPaprika hata ({exc})")
+        sonuc["veri_delta"] -= 3.0
+        return sonuc
 
 
 def fetch_dexscreener_candidates(limit_per_query: int = 10) -> list[dict[str, Any]]:
@@ -1187,6 +1244,7 @@ def evaluate_four_scores(
     solsniffer_calls_used: int = 0,
     coinstats_calls_used: int = 0,
     cryptorank_calls_used: int = 0,
+    dexpaprika_calls_used: int = 0,
 ) -> dict[str, Any]:
     zincir = aday["zincir"]
     adres = aday["adres"]
@@ -1275,6 +1333,22 @@ def evaluate_four_scores(
         veri_guveni -= 6.0
         risk -= 5.0
         notlar.append("Eksik Denetim: GeckoTerminal çapraz verisi alınamadı")
+
+    if (not gecko["ok"] or dexpaprika_calls_used < MAX_DEXPAPRIKA_CALLS_PER_RUN) and (
+        dexpaprika_calls_used < MAX_DEXPAPRIKA_CALLS_PER_RUN
+    ):
+        dexpaprika_calls_used += 1
+        dp = dexpaprika_sorgula(zincir, adres)
+        notlar.extend(dp["notlar"])
+        veri_guveni += dp["veri_delta"]
+        risk += dp["risk_delta"]
+        if dp["ok"]:
+            kaynak_basarili += 1
+            if dp["liq_usd"] and liq > 0:
+                dp_diff = abs(dp["liq_usd"] - liq) / max(dp["liq_usd"], liq) * 100.0
+                if dp_diff > 35.0:
+                    veri_guveni -= 10.0
+                    notlar.append(f"DexScreener-DexPaprika likidite farkı (%{dp_diff:.0f})")
 
     if age_h is None:
         eksik_denetim_var = True
@@ -1433,6 +1507,7 @@ def evaluate_four_scores(
         "solsniffer_calls_used": solsniffer_calls_used,
         "coinstats_calls_used": coinstats_calls_used,
         "cryptorank_calls_used": cryptorank_calls_used,
+        "dexpaprika_calls_used": dexpaprika_calls_used,
     }
 
 
@@ -1670,6 +1745,7 @@ def handle_telegram_message(chat_id: str, text: str) -> None:
         solsniffer_calls_used=0,
         coinstats_calls_used=0,
         cryptorank_calls_used=0,
+        dexpaprika_calls_used=0,
     )
     kart = format_coin_card(aday, res)
     send_telegram_to_chat(chat_id, f"💬 <b>Anlık Sorgu Sonucu</b>\n\n{kart}")
@@ -1720,7 +1796,7 @@ def listen_telegram_questions() -> None:
 
 
 def run_scan() -> None:
-    log("Dex_Score_Bot (Tavan/Veto + Renkli Satır Satır + Kriterli + Kontratlı + CoinStats + CryptoRank) başladı.")
+    log("Dex_Score_Bot (Tavan/Veto + Renkli Satır Satır + Kriterli + Kontratlı + CoinStats + CryptoRank + DexPaprika) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
     kayitlar = update_signal_performance(adaylar, SIGNAL_PERF_FILE)
@@ -1729,6 +1805,7 @@ def run_scan() -> None:
     solsniffer_calls_used = 0
     coinstats_calls_used = 0
     cryptorank_calls_used = 0
+    dexpaprika_calls_used = 0
     alert_count = 0
     evaluated_count = 0
     incelenen_raporlar: list[str] = []
@@ -1744,10 +1821,12 @@ def run_scan() -> None:
             solsniffer_calls_used,
             coinstats_calls_used,
             cryptorank_calls_used,
+            dexpaprika_calls_used,
         )
         solsniffer_calls_used = res["solsniffer_calls_used"]
         coinstats_calls_used = res["coinstats_calls_used"]
         cryptorank_calls_used = res["cryptorank_calls_used"]
+        dexpaprika_calls_used = res["dexpaprika_calls_used"]
         seen_tokens.add(key)
 
         alis_1s = int(aday["alis_1s"])

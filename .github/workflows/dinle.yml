@@ -1,0 +1,45 @@
+name: Dex_Score_Bot_Listen
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dex-score-bot-listen
+  cancel-in-progress: true
+
+jobs:
+  dinle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Kodlari indir
+        uses: actions/checkout@v4
+
+      - name: Python kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Kutupsaneleri yukle
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Dinleme modunu baslat
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GOPLUS_APP_KEY: ${{ secrets.GOPLUS_APP_KEY }}
+          GOPLUS_APP_SECRET: ${{ secrets.GOPLUS_APP_SECRET }}
+          SOLSNIFFER_API_KEY: ${{ secrets.SOLSNIFFER_API_KEY }}
+          CYBERSCOPE_API_KEY: ${{ secrets.CYBERSCOPE_API_KEY }}
+          COINSTATS_API_KEY: ${{ secrets.COINSTATS_API_KEY }}
+          CRYPTORANK_API_KEY: ${{ secrets.CRYPTORANK_API_KEY }}
+          DEXPAPRIKA_API_KEY: ${{ secrets.DEXPAPRIKA_API_KEY }}
+          BOT_OFFSET_FILE: telegram_offset.json
+        run: python bot.py --listen

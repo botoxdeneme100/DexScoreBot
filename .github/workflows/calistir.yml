@@ -4,12 +4,21 @@ on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Calisma modu"
+        required: true
+        default: "scan"
+        type: choice
+        options:
+          - scan
+          - listen
 
 permissions:
   contents: read
 
 concurrency:
-  group: dex-score-bot
+  group: dex-score-bot-${{ github.event.inputs.mode || 'scan' }}
   cancel-in-progress: false
 
 jobs:
@@ -33,6 +42,7 @@ jobs:
           path: |
             gorulen_tokenler.json
             sinyal_performans.json
+            telegram_offset.json
           key: seen-tokens-${{ github.run_number }}-${{ github.run_id }}
           restore-keys: |
             seen-tokens-
@@ -56,4 +66,10 @@ jobs:
           ENABLE_ISTHISCOINASCAM_SCRAPE: "0"
           SEEN_TOKENS_FILE: gorulen_tokenler.json
           SIGNAL_PERF_FILE: sinyal_performans.json
-        run: python bot.py --scan
+          BOT_OFFSET_FILE: telegram_offset.json
+        run: |
+          if [ "${{ inputs.mode }}" = "listen" ]; then
+            python bot.py --listen
+          else
+            python bot.py --scan
+          fi

@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import json
 import os
@@ -20,6 +21,8 @@ CYBERSCOPE_API_KEY = os.getenv("CYBERSCOPE_API_KEY", "").strip()
 ENABLE_ISTHISCOINASCAM_SCRAPE = os.getenv("ENABLE_ISTHISCOINASCAM_SCRAPE", "0").strip() == "1"
 SEEN_TOKENS_FILE = os.getenv("SEEN_TOKENS_FILE", "gorulen_tokenler.json").strip()
 SIGNAL_PERF_FILE = os.getenv("SIGNAL_PERF_FILE", "sinyal_performans.json").strip()
+BOT_OFFSET_FILE = os.getenv("BOT_OFFSET_FILE", "telegram_offset.json").strip()
+POLL_INTERVAL_SEC = float(os.getenv("POLL_INTERVAL_SEC", "2.0").strip() or "2.0")
 
 # Tarama ve puanlama sabitleri (tümü 0-100 ölçeğinde)
 MIN_LIQUIDITY_USD = 10000.0
@@ -119,6 +122,20 @@ def save_seen_tokens(path_str: str, seen: set[str]) -> None:
     save_json_file(path_str, trimmed)
 
 
+def load_telegram_offset(path_str: str) -> int:
+    raw = load_json_file(path_str, {"offset": 0})
+    if isinstance(raw, dict):
+        try:
+            return int(raw.get("offset") or 0)
+        except Exception:
+            return 0
+    return 0
+
+
+def save_telegram_offset(path_str: str, offset: int) -> None:
+    save_json_file(path_str, {"offset": int(offset)})
+
+
 def _request_with_429_retry(
     url: str,
     headers: dict[str, str],
@@ -137,7 +154,12 @@ def _request_with_429_retry(
         return None
 
 
-def _pair_to_candidate(pair: dict[str, Any], now_ts: int, kaynak: str) -> dict[str, Any] | None:
+def _pair_to_candidate(
+    pair: dict[str, Any],
+    now_ts: int,
+    kaynak: str,
+    min_liq_usd: float = MIN_LIQUIDITY_USD,
+) -> dict[str, Any] | None:
     chain_id = str(pair.get("chainId") or "").lower().strip()
     if chain_id != "solana" and chain_id not in EVM_CHAIN_IDS:
         return None
@@ -149,7 +171,7 @@ def _pair_to_candidate(pair: dict[str, Any], now_ts: int, kaynak: str) -> dict[s
         return None
 
     liq_usd = float((pair.get("liquidity") or {}).get("usd") or 0.0)
-    if liq_usd < MIN_LIQUIDITY_USD:
+    if liq_usd < min_liq_usd:
         return None
 
     txns_h1 = ((pair.get("txns") or {}).get("h1") or {})
@@ -438,6 +460,40 @@ def fetch_dexscreener_candidates(limit_per_query: int = 10) -> list[dict[str, An
             log(f"DexScreener istisna ({term}): {exc}")
 
     return adaylar[:MAX_CANDIDATES_PER_RUN]
+
+
+def fetch_single_token_candidate(adres: str, zincir: str | None = None) -> dict[str, Any] | None:
+    adres_temiz = (adres or "").strip()
+    if not adres_temiz:
+        return None
+
+    now_ts = utc_now_ts()
+    chains_to_try = (
+        [zincir.lower().strip()]
+        if zincir
+        else (["base", "bsc", "ethereum"] if adres_temiz.startswith("0x") else ["solana"])
+    )
+
+    for chain_id in chains_to_try:
+        if chain_id != "solana" and chain_id not in EVM_CHAIN_IDS:
+            continue
+        url = f"https://api.dexscreener.com/tokens/v1/{chain_id}/{adres_temiz}"
+        try:
+            resp = requests.get(url, timeout=12)
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            pairs = data if isinstance(data, list) else (data.get("pairs") or []) if isinstance(data, dict) else []
+            valid_pairs = [p for p in pairs if isinstance(p, dict)]
+            if not valid_pairs:
+                continue
+            valid_pairs.sort(key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0.0), reverse=True)
+            cand = _pair_to_candidate(valid_pairs[0], now_ts, "manual_query", min_liq_usd=0.0)
+            if cand:
+                return cand
+        except Exception as exc:
+            log(f"Tekli token sorgu hatası ({chain_id}:{adres_temiz}): {exc}")
+    return None
 
 
 def honeypot_sorgula(zincir: str, adres: str, timeout: int = 10) -> dict[str, Any]:
@@ -1248,6 +1304,54 @@ def evaluate_four_scores(aday: dict[str, Any], solsniffer_calls_used: int) -> di
     }
 
 
+def format_coin_card(aday: dict[str, Any], res: dict[str, Any]) -> str:
+    alis_1s = int(aday["alis_1s"])
+    satis_1s = int(aday["satis_1s"])
+    toplam_tx_1s = alis_1s + satis_1s
+    alis_oran_str = f" (%{alis_1s / toplam_tx_1s * 100:.0f})" if toplam_tx_1s > 0 else ""
+
+    holder_sayisi_str = ""
+    lp_holder_str = ""
+    for d in (res.get("goplus_detay_tr") or []):
+        if d.startswith("Holder Sayısı:"):
+            holder_sayisi_str = d.split(":", 1)[1].strip()
+        elif d.startswith("LP Holder Sayısı:"):
+            lp_holder_str = d.split(":", 1)[1].strip()
+
+    holder_parcalari: list[str] = []
+    if holder_sayisi_str:
+        holder_parcalari.append(f"Holder <b>{holder_sayisi_str}</b>")
+    if lp_holder_str:
+        holder_parcalari.append(f"LP <b>{lp_holder_str}</b>")
+    holder_satiri = "\n  👥 " + " · ".join(holder_parcalari) if holder_parcalari else ""
+
+    sinif_ikon = {
+        "Aday": "🟢",
+        "İzle": "🟡",
+        "Uzak dur": "🔴",
+    }.get(res["sinif"], "⚪")
+
+    zincir_ikon = {
+        "solana": "🟣",
+        "base": "🔵",
+        "ethereum": "⚪",
+        "bsc": "🟨",
+    }.get(aday["zincir"].lower(), "🔹")
+
+    skor_ikon = "🔥" if res["genel_skor"] >= 80 else ("⚡" if res["genel_skor"] >= 50 else "❄️")
+
+    return (
+        f"{sinif_ikon} <b>{aday['sembol']}</b> ({zincir_ikon} {aday['zincir'].upper()}) — <b>{res['sinif']}</b>\n"
+        f"  {skor_ikon} Genel: <b>{res['genel_skor']}/100</b> | 💧 Liq: <b>${aday['likidite_usd']:,.0f}</b> | 🔍 Kaynak: <b>{res['kaynak_sayisi']}</b>\n"
+        f"  📊 Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b>\n"
+        f"  🔁 İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>"
+        f"{holder_satiri}\n"
+        f"  📐 Kriterler: Kalite <b>{res['kalite']}</b> · Momentum <b>{res['momentum']}</b> · "
+        f"Risk <b>{res['risk']}</b> · Veri Güveni <b>{res['veri_guveni']}</b>\n"
+        f"  🔑 Kontrat: <code>{aday['adres']}</code>"
+    )
+
+
 def update_signal_performance(adaylar: list[dict[str, Any]], perf_path: str) -> list[dict[str, Any]]:
     kayitlar = load_json_file(perf_path, [])
     if not isinstance(kayitlar, list):
@@ -1319,10 +1423,10 @@ def record_new_signal(
     save_json_file(perf_path, kayitlar[-1000:])
 
 
-def _post_telegram_single(text: str) -> None:
+def _post_telegram_to_chat(chat_id: str, text: str) -> None:
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
+        "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
@@ -1335,13 +1439,13 @@ def _post_telegram_single(text: str) -> None:
         log(f"Telegram istisna: {exc}")
 
 
-def send_telegram_alert(text: str) -> None:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+def send_telegram_to_chat(chat_id: str, text: str) -> None:
+    if not TELEGRAM_BOT_TOKEN or not chat_id:
         log("Telegram kimlik bilgileri eksik; bildirim atlandı.")
         return
 
     if len(text) <= MAX_TELEGRAM_MSG_LEN:
-        _post_telegram_single(text)
+        _post_telegram_to_chat(chat_id, text)
         return
 
     parcalar: list[str] = []
@@ -1358,12 +1462,124 @@ def send_telegram_alert(text: str) -> None:
         parcalar.append(aktif)
 
     for idx, parca in enumerate(parcalar):
-        _post_telegram_single(parca)
+        _post_telegram_to_chat(chat_id, parca)
         if idx < len(parcalar) - 1:
             time.sleep(TELEGRAM_CHUNK_DELAY_SEC)
 
 
-def main() -> None:
+def send_telegram_alert(text: str) -> None:
+    send_telegram_to_chat(TELEGRAM_CHAT_ID, text)
+
+
+def _parse_token_query(text: str) -> tuple[str | None, str | None]:
+    clean = (text or "").strip()
+    if not clean:
+        return None, None
+
+    parts = clean.split()
+    cmd = parts[0].lower().split("@")[0]
+
+    zincir: str | None = None
+    adres: str | None = None
+
+    if cmd in {"/kontrol", "/analiz", "/sor"} and len(parts) >= 2:
+        if len(parts) >= 3 and parts[1].lower() in {"solana", "base", "ethereum", "bsc"}:
+            zincir = parts[1].lower()
+            adres = parts[2].strip()
+        else:
+            adres = parts[1].strip()
+    else:
+        m_evm = re.search(r"\b0x[a-fA-F0-9]{40}\b", clean)
+        if m_evm:
+            adres = m_evm.group(0)
+            for c in ("solana", "base", "ethereum", "bsc"):
+                if re.search(rf"\b{c}\b", clean, flags=re.IGNORECASE):
+                    zincir = c
+                    break
+        else:
+            m_sol = re.search(r"\b[1-9A-HJ-NP-Za-km-z]{32,44}\b", clean)
+            if m_sol:
+                adres = m_sol.group(0)
+                zincir = "solana"
+
+    return zincir, adres
+
+
+def handle_telegram_message(chat_id: str, text: str) -> None:
+    clean = (text or "").strip()
+    cmd = clean.split()[0].lower().split("@")[0] if clean else ""
+
+    if cmd in {"/start", "/yardim", "/help"}:
+        send_telegram_to_chat(
+            chat_id,
+            "🤖 <b>Dex_Score_Bot Soru Modu</b>\n"
+            "• <code>/kontrol base 0x...</code>\n"
+            "• <code>/kontrol solana So111...</code>\n"
+            "• Veya doğrudan kontrat adresi yapıştır.",
+        )
+        return
+
+    zincir, adres = _parse_token_query(clean)
+    if not adres:
+        return
+
+    send_telegram_to_chat(chat_id, f"🔎 İnceleniyor: <code>{adres}</code>")
+    aday = fetch_single_token_candidate(adres, zincir=zincir)
+    if not aday:
+        send_telegram_to_chat(chat_id, f"⚠️ Havuz bulunamadı: <code>{adres}</code>")
+        return
+
+    res = evaluate_four_scores(aday, solsniffer_calls_used=0)
+    kart = format_coin_card(aday, res)
+    not_satiri = f"\n  📝 Notlar: {', '.join(res['notlar'][:4])}" if res.get("notlar") else ""
+    send_telegram_to_chat(chat_id, f"💬 <b>Anlık Sorgu Sonucu</b>\n\n{kart}{not_satiri}")
+
+
+def listen_telegram_questions() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        log("TELEGRAM_BOT_TOKEN eksik; dinleme modu başlatılamadı.")
+        return
+
+    offset = load_telegram_offset(BOT_OFFSET_FILE)
+    log(f"Telegram soru dinleme modu başladı (offset={offset}).")
+
+    while True:
+        try:
+            resp = requests.get(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
+                params={"offset": offset, "timeout": 25},
+                timeout=35,
+            )
+            if resp.status_code != 200:
+                log(f"getUpdates hatası: HTTP {resp.status_code}")
+                time.sleep(POLL_INTERVAL_SEC)
+                continue
+
+            updates = (resp.json() or {}).get("result") or []
+            for upd in updates:
+                if not isinstance(upd, dict):
+                    continue
+                update_id = int(upd.get("update_id") or 0)
+                if update_id >= offset:
+                    offset = update_id + 1
+                    save_telegram_offset(BOT_OFFSET_FILE, offset)
+
+                msg = upd.get("message") or upd.get("edited_message") or {}
+                chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
+                text = str(msg.get("text") or "").strip()
+                if not chat_id or not text:
+                    continue
+
+                if TELEGRAM_CHAT_ID and chat_id != TELEGRAM_CHAT_ID:
+                    continue
+
+                handle_telegram_message(chat_id, text)
+        except Exception as exc:
+            log(f"Dinleme döngüsü hatası: {exc}")
+            time.sleep(POLL_INTERVAL_SEC)
+
+
+def run_scan() -> None:
     log("Dex_Score_Bot (Tavan/Veto + Renkli Satır Satır + Kriterli + Kontratlı Telegram) başladı.")
     seen_tokens = load_seen_tokens(SEEN_TOKENS_FILE)
     adaylar = fetch_dexscreener_candidates()
@@ -1387,8 +1603,6 @@ def main() -> None:
 
         alis_1s = int(aday["alis_1s"])
         satis_1s = int(aday["satis_1s"])
-        toplam_tx_1s = alis_1s + satis_1s
-        alis_oran_str = f" (%{alis_1s / toplam_tx_1s * 100:.0f})" if toplam_tx_1s > 0 else ""
 
         log(
             f"{aday['zincir'].upper()} | {aday['sembol']} | Sınıf: {res['sinif']} | "
@@ -1402,51 +1616,7 @@ def main() -> None:
             alert_count += 1
             record_new_signal(kayitlar, aday, res, SIGNAL_PERF_FILE)
 
-        holder_sayisi_str = ""
-        lp_holder_str = ""
-        for d in (res.get("goplus_detay_tr") or []):
-            if d.startswith("Holder Sayısı:"):
-                holder_sayisi_str = d.split(":", 1)[1].strip()
-            elif d.startswith("LP Holder Sayısı:"):
-                lp_holder_str = d.split(":", 1)[1].strip()
-
-        holder_parcalari: list[str] = []
-        if holder_sayisi_str:
-            holder_parcalari.append(f"Holder <b>{holder_sayisi_str}</b>")
-        if lp_holder_str:
-            holder_parcalari.append(f"LP <b>{lp_holder_str}</b>")
-        holder_satiri = (
-            f"\n  👥 " + " · ".join(holder_parcalari)
-            if holder_parcalari
-            else ""
-        )
-
-        sinif_ikon = {
-            "Aday": "🟢",
-            "İzle": "🟡",
-            "Uzak dur": "🔴",
-        }.get(res["sinif"], "⚪")
-
-        zincir_ikon = {
-            "solana": "🟣",
-            "base": "🔵",
-            "ethereum": "⚪",
-            "bsc": "🟨",
-        }.get(aday["zincir"].lower(), "🔹")
-
-        skor_ikon = "🔥" if res["genel_skor"] >= 80 else ("⚡" if res["genel_skor"] >= 50 else "❄️")
-
-        coin_blogu = (
-            f"{sinif_ikon} <b>{aday['sembol']}</b> ({zincir_ikon} {aday['zincir'].upper()}) — <b>{res['sinif']}</b>\n"
-            f"  {skor_ikon} Genel: <b>{res['genel_skor']}/100</b> | 💧 Liq: <b>${aday['likidite_usd']:,.0f}</b> | 🔍 Kaynak: <b>{res['kaynak_sayisi']}</b>\n"
-            f"  📊 Hacim: 1s <b>${aday['hacim_1s']:,.0f}</b> · 24s <b>${aday['hacim_24s']:,.0f}</b>\n"
-            f"  🔁 İşlem (1s): Alış <b>{alis_1s}</b>{alis_oran_str} · Satış <b>{satis_1s}</b>"
-            f"{holder_satiri}\n"
-            f"  📐 Kriterler: Kalite <b>{res['kalite']}</b> · Momentum <b>{res['momentum']}</b> · "
-            f"Risk <b>{res['risk']}</b> · Veri Güveni <b>{res['veri_guveni']}</b>\n"
-            f"  🔑 Kontrat: <code>{aday['adres']}</code>"
-        )
-        incelenen_raporlar.append(coin_blogu)
+        incelenen_raporlar.append(format_coin_card(aday, res))
 
     save_seen_tokens(SEEN_TOKENS_FILE, seen_tokens)
     log(f"Tarama tamamlandı. Yeni Aday bildirimi: {alert_count}, Toplam görülen: {len(seen_tokens)}")
@@ -1469,6 +1639,26 @@ def main() -> None:
         f"{taranan_blogu}"
     )
     send_telegram_alert(rapor_msg)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Dex_Score_Bot")
+    parser.add_argument(
+        "--listen",
+        action="store_true",
+        help="Telegram'dan gelen coin sorularını polling ile dinler.",
+    )
+    parser.add_argument(
+        "--scan",
+        action="store_true",
+        help="Tek seferlik tarama raporu üretir (varsayılan).",
+    )
+    args = parser.parse_args()
+
+    if args.listen:
+        listen_telegram_questions()
+    else:
+        run_scan()
 
 
 if __name__ == "__main__":
